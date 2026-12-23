@@ -3,6 +3,7 @@ uvicorn[standard]==0.54.0
 SQLAlchemy==2.1.9
 pydantic-settings==2.16.3
 httpx==0.28.1  # OddsPapi client (also used by FastAPI's test client)
+psycopg[binary]==3.3.10  # Postgres, for hosting the usage caps in a persistent database
 
 # tests
 pytest==9.2.0

@@ -3,7 +3,7 @@ import logging
 import time
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import Callable, Sequence
+from typing import Callable, Protocol, Sequence
 
 from .adapters.base import Adapter
 from .adapters.code_converters import CodeConverter, ConversionError, RealConversion
@@ -53,6 +53,15 @@ class RealAttempt:
     result: RealConversion | None                    # the first service that succeeded
     errors: list[str]                                # why each tried service failed
     tried: list[str]                                 # provider names, in order
+    limited: bool = False                            # every tried service was over its cap
+
+
+class ProviderBudget(Protocol):
+    def reserve(self, provider: str) -> str | None:
+        """Take one slot under the service's caps; None = OK, else the reason it's refused."""
+
+    def release(self, provider: str) -> None:
+        """Give back a slot when the call failed (nothing was spent)."""
 
 
 TOTAL_TIMEOUT_SECONDS = 75.0  # all services together (each one has its own 30 s limit)
@@ -60,11 +69,14 @@ TOTAL_TIMEOUT_SECONDS = 75.0  # all services together (each one has its own 30 s
 
 def convert_real(code: str, from_company: str, to_company: str,
                  converters: Sequence[CodeConverter],
-                 clock: Callable[[], float] = time.monotonic) -> RealAttempt:
+                 clock: Callable[[], float] = time.monotonic,
+                 budget: ProviderBudget | None = None) -> RealAttempt:
     """Try each configured service that supports this pair (e.g. BetRelay, then
     ManageBetCodes). Services without an API key, or without both companies, are skipped
-    silently. Every attempt and its outcome is logged (never the code's owner or any key)."""
+    silently. A service over its daily/monthly cap (budget) is skipped without being called.
+    Every attempt and its outcome is logged (never the code's owner or any key)."""
     errors, tried = [], []
+    limited_count = 0
     started = clock()
     for c in converters:
         if not c.configured or not c.supports(from_company, to_company):
@@ -75,10 +87,22 @@ def convert_real(code: str, from_company: str, to_company: str,
                         from_company, to_company, c.provider_name)
             break
         tried.append(c.provider_name)
+        if budget is not None:
+            refused = budget.reserve(c.provider)
+            if refused:
+                log.warning("External conversion %s->%s: %s skipped: %s", from_company, to_company,
+                            c.provider_name, refused)
+                errors.append(f"{c.provider_name}: {refused}.")
+                limited_count += 1
+                continue
         log.info("External conversion %s->%s: trying %s", from_company, to_company, c.provider_name)
         try:
             result = c.convert_code(code, from_company, to_company)
-        except ConversionError as e:
+        except BaseException as e:
+            if budget is not None:
+                budget.release(c.provider)  # failed: nothing was spent
+            if not isinstance(e, ConversionError):
+                raise
             log.warning("External conversion %s->%s: %s failed: %s", from_company, to_company,
                         c.provider_name, e.reason)
             errors.append(str(e))
@@ -87,7 +111,7 @@ def convert_real(code: str, from_company: str, to_company: str,
                  from_company, to_company, c.provider_name, result.converted, result.skipped,
                  clock() - started)
         return RealAttempt(result, errors, tried)
-    return RealAttempt(None, errors, tried)
+    return RealAttempt(None, errors, tried, limited=bool(tried) and limited_count == len(tried))
 
 
 def convert(code: str, source: Adapter, target: Adapter,

@@ -47,6 +47,11 @@ def client():
     from app.db import Base, engine
     from app.main import app
 
+    import app.main as main_module
+    # Fresh cache, visitor limiter and caps for every test (they're shared objects in the app).
+    main_module._conversion_cache = None
+    main_module._visitor_limiter = None
+    main_module._provider_budget = None
     Base.metadata.drop_all(engine)  # fresh tables for every test
     with TestClient(app) as c:      # runs startup: creates tables + default aliases
         yield c

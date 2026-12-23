@@ -1,9 +1,15 @@
-"""Database: tables team_aliases, unmatched_picks and oddspapi_usage."""
+"""Database: tables team_aliases, unmatched_picks, oddspapi_usage and provider_usage.
+
+The usage tables hold the spending caps, so they must survive restarts and redeploys: on a
+host with a temporary disk, point CROSSOVER_DATABASE_URL at a persistent volume
+(sqlite:////data/crossover.db) or at Postgres (postgres://...). See "Deploying" in README.md.
+"""
 import logging
 import threading
 from datetime import datetime, timezone
 
-from sqlalchemy import DateTime, Float, Integer, String, create_engine, select
+from sqlalchemy import DateTime, Float, Integer, String, create_engine, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -49,13 +55,40 @@ class OddsPapiUsage(Base):
     requests: Mapped[int] = mapped_column(Integer, default=0)
 
 
+class ProviderUsage(Base):
+    """Successful paid conversions per service, per UTC day ("d:2026-12-22") and month ("m:2026-12")."""
+    __tablename__ = "provider_usage"
+
+    provider: Mapped[str] = mapped_column(String(40), primary_key=True)
+    period: Mapped[str] = mapped_column(String(12), primary_key=True)
+    count: Mapped[int] = mapped_column(Integer, default=0)
+
+
+def normalize_database_url(url: str) -> str:
+    """Hosts hand out postgres://... URLs; SQLAlchemy wants postgresql+psycopg://..."""
+    for prefix in ("postgres://", "postgresql://"):
+        if url.startswith(prefix):
+            return "postgresql+psycopg://" + url[len(prefix):]
+    return url
+
+
+def database_is_temporary(url: str) -> bool:
+    """True for storage that a restart or redeploy may wipe: in-memory SQLite, or a SQLite file
+    given by a relative path (inside the app folder, which many hosts rebuild on deploy)."""
+    if not url.startswith("sqlite"):
+        return False
+    path = url.split("///", 1)[1] if "///" in url else ""
+    return path in ("", ":memory:") or not path.startswith("/")
+
+
 def make_engine(url: str):
+    url = normalize_database_url(url)
     if url in ("sqlite://", "sqlite:///:memory:"):
         # In-memory DB (tests): share one connection so every session sees the same data.
         return create_engine(url, connect_args={"check_same_thread": False}, poolclass=StaticPool)
     if url.startswith("sqlite"):
         return create_engine(url, connect_args={"check_same_thread": False})
-    return create_engine(url)
+    return create_engine(url, pool_pre_ping=True)
 
 
 engine = make_engine(settings.database_url)
@@ -106,3 +139,70 @@ class DbRequestBudget:
             except Exception:  # noqa: BLE001 - if we can't count, don't spend quota
                 logging.getLogger("crossover").exception("Could not record OddsPapi usage")
                 return False
+
+
+class DbProviderBudget:
+    """Daily and monthly caps per paid service, stored in the database (survives restarts).
+
+    reserve() takes a slot BEFORE the call (one atomic "add 1 only if under the cap" update per
+    period, so parallel requests can't overshoot); release() gives it back when the call fails,
+    so only successful conversions count.
+    """
+
+    def __init__(self, caps: dict[str, tuple[int, int]], session_factory=None,
+                 now=lambda: datetime.now(timezone.utc)):
+        self.caps = caps  # provider -> (daily cap, monthly cap)
+        self._sessions = session_factory or SessionLocal
+        self._now = now
+
+    def _periods(self) -> tuple[str, str]:
+        now = self._now()
+        return now.strftime("d:%Y-%m-%d"), now.strftime("m:%Y-%m")
+
+    def reserve(self, provider: str) -> str | None:
+        """None = slot taken. Otherwise a short reason (shown to users) and nothing is taken."""
+        daily, monthly = self.caps.get(provider, (0, 0))
+        day, month = self._periods()
+        try:
+            with self._sessions() as db:
+                for period in (day, month):
+                    if db.get(ProviderUsage, (provider, period)) is None:
+                        try:
+                            with db.begin_nested():
+                                db.add(ProviderUsage(provider=provider, period=period, count=0))
+                        except IntegrityError:
+                            pass  # another request created it first
+                for period, cap, label in ((day, daily, "daily"), (month, monthly, "monthly")):
+                    res = db.execute(update(ProviderUsage)
+                                     .where(ProviderUsage.provider == provider,
+                                            ProviderUsage.period == period,
+                                            ProviderUsage.count < cap)
+                                     .values(count=ProviderUsage.count + 1))
+                    if res.rowcount != 1:
+                        db.rollback()
+                        return f"{label} conversion limit reached"
+                db.commit()
+                return None
+        except Exception:  # noqa: BLE001 - if we can't count, don't spend money
+            logging.getLogger("crossover").exception("Could not record %s usage", provider)
+            return "usage couldn't be recorded"
+
+    def release(self, provider: str) -> None:
+        """Give back a slot taken by reserve() (the call failed, so nothing was spent)."""
+        try:
+            with self._sessions() as db:
+                for period in self._periods():
+                    db.execute(update(ProviderUsage)
+                               .where(ProviderUsage.provider == provider,
+                                      ProviderUsage.period == period, ProviderUsage.count > 0)
+                               .values(count=ProviderUsage.count - 1))
+                db.commit()
+        except Exception:  # noqa: BLE001
+            logging.getLogger("crossover").exception("Could not release %s usage", provider)
+
+    def used(self, provider: str) -> tuple[int, int]:
+        """(used today, used this month)."""
+        with self._sessions() as db:
+            day, month = self._periods()
+            return tuple((db.get(ProviderUsage, (provider, p)) or ProviderUsage(count=0)).count or 0
+                         for p in (day, month))

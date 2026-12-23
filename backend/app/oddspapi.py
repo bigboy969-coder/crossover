@@ -77,6 +77,16 @@ MARKETS_TTL = timedelta(hours=24)
 TIMEOUT = httpx.Timeout(15.0)
 
 
+FAILURE_BACKOFF_START = timedelta(minutes=1)
+FAILURE_BACKOFF_MAX = timedelta(minutes=30)
+
+
+@dataclass(frozen=True)
+class _Failure:
+    retry_at: datetime
+    backoff: timedelta
+
+
 class OddsPapiError(Exception):
     """Real odds couldn't be fetched. The message is safe to show (never contains the key)."""
 
@@ -210,9 +220,17 @@ class OddsPapiClient:
         self._http = http or httpx.Client(base_url=BASE_URL, timeout=TIMEOUT)
         self._now = now
         self._sleep = sleep
-        self._lock = threading.RLock()
+        # Locks: one per company (a slow refresh of one company never blocks another), one
+        # for the shared names/markets lists, and one around OddsPapi calls themselves
+        # (they have to be spaced out anyway). Order: company -> shared -> network.
+        self._locks_guard = threading.Lock()
+        self._company_locks: dict[str, threading.Lock] = {}
+        self._shared_lock = threading.Lock()
+        self._net_lock = threading.Lock()
         self._last_call: dict[str, float] = {}
-        self._odds_cache: dict[str, tuple[datetime, list[OddsFixture]]] = {}
+        # (company id, league batch) -> (fetched at, raw fixtures) and -> failure backoff
+        self._batch_cache: dict[tuple[str, str], tuple[datetime, list[dict]]] = {}
+        self._failures: dict[tuple[str, str], _Failure] = {}
         self._names: dict[str, dict] = {}            # fixtureId -> fixture info with names
         self._names_at: datetime | None = None
         self._market_map: dict[str, tuple[str, dict[str, str]]] | None = None
@@ -256,27 +274,90 @@ class OddsPapiClient:
 
     def fixtures_for(self, company_id: str) -> list[OddsFixture]:
         """Upcoming fixtures with this company's real odds, sorted by kickoff.
-        Raises OddsPapiError when nothing usable can be fetched."""
-        with self._lock:
+
+        Leagues are fetched in batches of 5, each cached on its own. A batch that fails is not
+        retried until its backoff passes (1 min, doubling up to 30 min), so a broken OddsPapi
+        doesn't burn the monthly budget; meanwhile its last good copy (if any) is used, and
+        batches that worked are kept. Raises OddsPapiError only if nothing usable is left."""
+        if not self.tournament_ids:
+            raise OddsPapiError("No leagues configured (CROSSOVER_ODDSPAPI_TOURNAMENT_IDS).")
+        with self._company_lock(company_id):
             now = self._now()
-            cached = self._odds_cache.get(company_id)
-            if cached is None or now - cached[0] >= self.cache_ttl:
-                try:
-                    cached = (now, self._fetch(company_id))
-                    self._odds_cache[company_id] = cached
-                except OddsPapiError as e:
-                    if cached is None:
-                        raise
-                    log.warning("Using cached odds for %s: %s", company_id, e)
-            return [f for f in cached[1] if f.kickoff > now]  # skip games that have started
+            raw: list[dict] = []
+            usable = False
+            first_error: OddsPapiError | None = None
+            for batch in self._batches():
+                key = (company_id, batch)
+                cached = self._batch_cache.get(key)
+                if cached and now - cached[0] < self.cache_ttl:
+                    raw += cached[1]
+                    usable = True
+                    continue
+                failure = self._failures.get(key)
+                if failure and now < failure.retry_at:
+                    error = OddsPapiError(f"OddsPapi failed recently; trying again after "
+                                          f"{failure.retry_at:%H:%M} UTC.")
+                else:
+                    try:
+                        fetched = self._fetch_batch(company_id, batch)
+                    except OddsPapiError as e:
+                        backoff = min(failure.backoff * 2, FAILURE_BACKOFF_MAX) if failure \
+                            else FAILURE_BACKOFF_START
+                        self._failures[key] = _Failure(now + backoff, backoff)
+                        log.warning("OddsPapi %s leagues %s failed (next try in %s): %s",
+                                    company_id, batch, backoff, e)
+                        error = e
+                    else:
+                        self._batch_cache[key] = (now, fetched)
+                        self._failures.pop(key, None)
+                        raw += fetched
+                        usable = True
+                        continue
+                if cached:  # out of date, but better than nothing
+                    raw += cached[1]
+                    usable = True
+                first_error = first_error or error
+            if not usable:
+                raise first_error or OddsPapiError("No odds available.")
+            fixtures = self._parse(company_id, raw)
+        return [f for f in fixtures if f.kickoff > now]  # skip games that have started
 
     # ---- fetching ------------------------------------------------------------------
 
-    def _fetch(self, company_id: str) -> list[OddsFixture]:
-        if not self.tournament_ids:
-            raise OddsPapiError("No leagues configured (CROSSOVER_ODDSPAPI_TOURNAMENT_IDS).")
+    def _company_lock(self, company_id: str) -> threading.Lock:
+        with self._locks_guard:
+            return self._company_locks.setdefault(company_id, threading.Lock())
+
+    def _batches(self) -> list[str]:
+        """League IDs in groups of 5 (OddsPapi's limit per request)."""
+        ids = self.tournament_ids
+        return [",".join(map(str, ids[i:i + MAX_TOURNAMENTS])) for i in range(0, len(ids), MAX_TOURNAMENTS)]
+
+    def _fetch_batch(self, company_id: str, batch: str) -> list[dict]:
+        """One league batch for one company. Tries each slug until one is accepted."""
+        slugs = [self.resolved_slug[company_id]] if company_id in self.resolved_slug \
+            else self.usable_slugs(company_id)
+        if not slugs:
+            raise OddsPapiError(f"No OddsPapi bookmaker on our plan for {company_id}.")
+        last_error: OddsPapiError | None = None
+        for slug in slugs:
+            try:
+                data = self._get("/odds-by-tournaments", {"tournamentIds": batch, "bookmaker": slug})
+            except _NoFixtures:
+                # The bookmaker exists on our plan; nothing listed in these leagues.
+                log.info("OddsPapi: no fixtures for %s in tournaments %s", slug, batch)
+                self.resolved_slug[company_id] = slug
+                return []
+            except _BookmakerRejected as e:
+                last_error = e
+                continue  # try the next slug for this company
+            self.resolved_slug[company_id] = slug
+            return _as_fixture_list(data)
+        raise last_error or OddsPapiError("No OddsPapi bookmaker slug worked.")
+
+    def _parse(self, company_id: str, raw: list[dict]) -> list[OddsFixture]:
         market_map = self._markets()
-        raw, slug = self._odds_by_tournaments(company_id)
+        slug = self.bookmaker_for(company_id)
         # Names are needed only for not-yet-started fixtures inside the names window
         # (/fixtures?statusId=0&from&to lists exactly those). Later games are skipped for now.
         window_end = self._names_window_end()
@@ -286,7 +367,10 @@ class OddsPapiClient:
             and (k := parse_time(f.get("startTime") or f.get("commenceTime"))) and k < window_end
         }
         if nameless_upcoming:
-            self._load_names(missing_ids=nameless_upcoming)
+            try:
+                self._load_names(missing_ids=nameless_upcoming)
+            except OddsPapiError as e:
+                log.warning("Couldn't refresh team names (using the last list): %s", e)
 
         fixtures, nameless = [], 0
         for f in raw:
@@ -308,32 +392,6 @@ class OddsPapiClient:
             log.warning("Skipped %d OddsPapi fixtures without team names", nameless)
         return sorted(fixtures, key=lambda x: x.kickoff)
 
-    def _odds_by_tournaments(self, company_id: str) -> tuple[list[dict], str]:
-        """One request per 5 leagues (OddsPapi's limit). Tries each slug until one is accepted."""
-        ids = self.tournament_ids
-        batches = [",".join(map(str, ids[i:i + MAX_TOURNAMENTS])) for i in range(0, len(ids), MAX_TOURNAMENTS)]
-        slugs = [self.resolved_slug[company_id]] if company_id in self.resolved_slug \
-            else self.usable_slugs(company_id)
-        if not slugs:
-            raise OddsPapiError(f"No OddsPapi bookmaker on our plan for {company_id}.")
-        last_error: OddsPapiError | None = None
-        for slug in slugs:
-            fixtures: list[dict] = []
-            try:
-                for batch in batches:
-                    try:
-                        fixtures += _as_fixture_list(self._get(
-                            "/odds-by-tournaments", {"tournamentIds": batch, "bookmaker": slug}))
-                    except _NoFixtures:
-                        # The bookmaker exists on our plan; nothing listed in these leagues.
-                        log.info("OddsPapi: no fixtures for %s in tournaments %s", slug, batch)
-            except _BookmakerRejected as e:
-                last_error = e
-                continue  # try the next slug for this company
-            self.resolved_slug[company_id] = slug
-            return fixtures, slug
-        raise last_error or OddsPapiError("No OddsPapi bookmaker slug worked.")
-
     def _names_window_end(self) -> datetime:
         return (self._names_at or self._now()) + NAMES_WINDOW
 
@@ -341,6 +399,10 @@ class OddsPapiClient:
         """Team/league names for every soccer fixture in the next NAMES_WINDOW, in ONE request
         whatever the number of leagues. Refetched when old (NAMES_TTL), or when new fixtures
         appear, but at most once per cache TTL so a few stragglers don't burn quota."""
+        with self._shared_lock:
+            self._load_names_locked(missing_ids)
+
+    def _load_names_locked(self, missing_ids: set[str]) -> None:
         now = self._now()
         age = now - self._names_at if self._names_at else None
         if age is not None and age < NAMES_TTL:
@@ -358,6 +420,10 @@ class OddsPapiClient:
         self._names_at = now
 
     def _markets(self) -> dict[str, tuple[str, dict[str, str]]]:
+        with self._shared_lock:
+            return self._markets_locked()
+
+    def _markets_locked(self) -> dict[str, tuple[str, dict[str, str]]]:
         now = self._now()
         if self._market_map is not None and now - self._markets_at < MARKETS_TTL:
             return self._market_map
@@ -383,7 +449,12 @@ class OddsPapiClient:
             self._sleep(wait + SAFETY_GAP)
 
     def _get(self, path: str, params: dict) -> Any:
-        """One API call: budget check, polite spacing, one retry if told to slow down, safe errors."""
+        """One API call: budget check, polite spacing, one retry if told to slow down, safe errors.
+        Calls go out one at a time (OddsPapi wants gaps between them anyway)."""
+        with self._net_lock:
+            return self._get_locked(path, params)
+
+    def _get_locked(self, path: str, params: dict) -> Any:
         for attempt in (1, 2):
             self._wait_politely(path)
             if not self._budget.try_spend():

@@ -21,9 +21,11 @@ from .companies import COMPANIES, Company, get_company
 from .config import settings
 from .convert import convert, convert_real
 from .converter_catalog import CatalogUnavailable, CompanySupport, ConverterCatalog
-from .db import UnmatchedPickLog, get_db, init_db, load_team_names
+from .db import (DbProviderBudget, UnmatchedPickLog, database_is_temporary, get_db, init_db,
+                 load_team_names)
 from .adapters.sportybet_adapter import SportyBetError
 from .oddspapi import OddsPapiError
+from .protection import ConversionCache, VisitorLimiter, client_ip
 from .picks import REASON_TEXT, CodeError, CodeExpired, CodeNotFound, Reason, total_odds
 from .schemas import (CompanyOut, CompanySupportOut, ConvertersResponse, ConvertRequest, ConvertResponse, FixtureOut, RealConversionOut,
                       RealSelectionOut,
@@ -36,6 +38,11 @@ log = logging.getLogger("crossover")
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     init_db()
+    if database_is_temporary(settings.database_url):
+        log.warning("The spending caps and usage counters are stored in %s, which a restart or "
+                    "redeploy may wipe. On a server, set CROSSOVER_DATABASE_URL to a persistent "
+                    "volume (sqlite:////data/crossover.db) or Postgres. See README > Deploying.",
+                    settings.database_url)
     yield
 
 
@@ -194,7 +201,7 @@ def require_company(company_id: str) -> Company:
 
 
 @app.post("/api/convert", response_model=ConvertResponse)
-def convert_code(req: ConvertRequest, db: Session = Depends(get_db)):
+def convert_code(req: ConvertRequest, request: Request, db: Session = Depends(get_db)):
     """1. A code Crossover made (demo or real-odds companies): converted here, as before.
     2. Any other code: a real code, so try the real-code services (BetRelay, then
        ManageBetCodes) when both companies are supported and a key is set.
@@ -203,7 +210,7 @@ def convert_code(req: ConvertRequest, db: Session = Depends(get_db)):
     if source_company.id == target_company.id:
         raise HTTPException(400, "Choose two different companies.")
     if not settings.demo_mode:
-        return _strict_conversion(req, source_company, target_company)
+        return _strict_conversion(req, source_company, target_company, request)
     source, target = get_adapter(source_company.id), get_adapter(target_company.id)
     converters = get_converters()
     real_possible = any(c.configured and c.supports(source_company.id, target_company.id)
@@ -221,11 +228,8 @@ def convert_code(req: ConvertRequest, db: Session = Depends(get_db)):
 
     # Anything else is a REAL code from a bookmaker's own site: outside services only,
     # and no fake fallback (Crossover can't read a real code itself).
-    attempt = convert_real(req.code, source_company.id, target_company.id, converters)
-    if attempt.result is not None:
-        return _real_response(req, source_company, target_company, attempt.result)
-    if attempt.tried:
-        raise HTTPException(422, "Couldn’t convert this code. " + " ".join(attempt.errors))
+    if real_possible:
+        return _protected_real_conversion(req, source_company, target_company, request, converters)
     if source is not None and target is not None:
         # No service can handle this pair (or no keys): keep the old behaviour, where
         # Crossover looks for a code it made itself (this also serves old demo codes).
@@ -235,20 +239,80 @@ def convert_code(req: ConvertRequest, db: Session = Depends(get_db)):
              f"{target_company.display_name} yet.")
 
 
-def _strict_conversion(req: ConvertRequest, source: Company, target: Company) -> ConvertResponse:
+def _strict_conversion(req: ConvertRequest, source: Company, target: Company,
+                       request: Request) -> ConvertResponse:
     """Normal (non-demo) conversions: real codes only, supported pairs only, real services
     only. Never a Crossover code, never a fallback."""
     require_supported_pair(source, target)  # before any service is called
     if looks_like_crossover_code(req.code):
         raise HTTPException(400, "That’s a Crossover practice code, not a real booking code. "
                                  f"Paste a booking code from {source.display_name}.")
-    attempt = convert_real(req.code, source.id, target.id, get_converters())
+    converters = get_converters()
+    if not any(c.configured and c.supports(source.id, target.id) for c in converters):
+        raise HTTPException(503, f"Converting {source.display_name} codes to "
+                                 f"{target.display_name} isn’t available right now. Try again later.")
+    return _protected_real_conversion(req, source, target, request, converters)
+
+
+def _protected_real_conversion(req: ConvertRequest, source: Company, target: Company,
+                               request: Request, converters) -> ConvertResponse:
+    """A real-code conversion through the paid services, protected by:
+    1. a short cache of SUCCESSFUL conversions (free, no limits used),
+    2. the per-visitor limit (only requests that would reach a paid service count),
+    3. each service's daily/monthly cap, stored in the database."""
+    cache = get_conversion_cache()
+    cached = cache.get(source.id, target.id, req.code)
+    if cached is not None:
+        log.info("Conversion %s->%s served from cache", source.id, target.id)
+        return _real_response(req, source, target, cached)
+
+    wait = get_visitor_limiter().hit(client_ip(request, settings.trusted_proxy_count))
+    if wait is not None:
+        raise HTTPException(429, f"Too many conversions. Try again in {wait} seconds.",
+                            headers={"Retry-After": str(wait)})
+
+    attempt = convert_real(req.code, source.id, target.id, converters,
+                           budget=get_provider_budget())
     if attempt.result is not None:
+        cache.put(source.id, target.id, req.code, attempt.result)
         return _real_response(req, source, target, attempt.result)
+    if attempt.limited:
+        raise HTTPException(503, "Conversions are paused because today’s or this month’s limit "
+                                 "has been reached. Try again later. (" + " ".join(attempt.errors) + ")")
     if attempt.tried:
         raise HTTPException(422, "Couldn’t convert this code. " + " ".join(attempt.errors))
     raise HTTPException(503, f"Converting {source.display_name} codes to "
                              f"{target.display_name} isn’t available right now. Try again later.")
+
+
+_visitor_limiter: VisitorLimiter | None = None
+_conversion_cache: ConversionCache | None = None
+_provider_budget: DbProviderBudget | None = None
+
+
+def get_visitor_limiter() -> VisitorLimiter:
+    global _visitor_limiter
+    if _visitor_limiter is None:
+        _visitor_limiter = VisitorLimiter([(settings.conversion_limit_per_minute, 60),
+                                           (settings.conversion_limit_per_hour, 3600)])
+    return _visitor_limiter
+
+
+def get_conversion_cache() -> ConversionCache:
+    global _conversion_cache
+    if _conversion_cache is None:
+        _conversion_cache = ConversionCache(settings.conversion_cache_ttl)
+    return _conversion_cache
+
+
+def get_provider_budget() -> DbProviderBudget:
+    global _provider_budget
+    if _provider_budget is None:
+        _provider_budget = DbProviderBudget({
+            "betrelay": (settings.betrelay_daily_cap, settings.betrelay_monthly_cap),
+            "managebetcodes": (settings.mbc_daily_cap, settings.mbc_monthly_cap),
+        })
+    return _provider_budget
 
 
 def looks_like_crossover_code(code: str) -> bool:

@@ -51,6 +51,23 @@ class Settings(BaseSettings):
     # Country site the codes belong to: tz, ng, ke or gh. Codes only work on their country's site.
     conversion_country: str = "tz"
 
+    # --- Protecting the paid services ---
+    # Per visitor: conversions that would reach a paid service (refused pairs and cache hits
+    # don't count). Kept in memory; 0 = no limit.
+    conversion_limit_per_minute: int = 3
+    conversion_limit_per_hour: int = 20
+    # How many proxies sit in front of the app (0 = none: use the connection's address).
+    # Behind one proxy/load balancer (most hosts) set 1, so X-Forwarded-For is used safely.
+    trusted_proxy_count: int = 0
+    # Daily / monthly caps on SUCCESSFUL conversions per service, stored in the database
+    # (UTC days and months). 0 = never call that service. Defaults match the free plans.
+    betrelay_daily_cap: int = 5
+    betrelay_monthly_cap: int = 50
+    mbc_daily_cap: int = 2
+    mbc_monthly_cap: int = 2
+    # Successful conversions are reused for this many seconds (failures are never cached).
+    conversion_cache_ttl: int = 600
+
     @property
     def sportybet_region_list(self) -> list[str]:
         return [r.strip().lower() for r in self.sportybet_regions.split(",") if r.strip()] or ["tz"]

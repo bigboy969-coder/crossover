@@ -582,3 +582,96 @@ def test_convert_when_oddspapi_is_down_is_503(client, monkeypatch):
     assert r.status_code == 503
     assert r.json()["detail"].startswith("Real odds are unavailable right now.")
     assert client.get("/api/fixtures/betway").status_code == 503
+
+
+# ---- failure backoff, partial batches, locking ---------------------------------------
+
+def failing_after(server, fail_batches=(), fail_all=False):
+    """Make chosen odds batches (or everything) answer 500."""
+    original = server.handler
+
+    def handler(request):
+        params = dict(request.url.params)
+        if request.url.path.endswith("/odds-by-tournaments") and (
+                fail_all or params.get("tournamentIds") in fail_batches):
+            server.calls.append(("/odds-by-tournaments", params))
+            return httpx.Response(500, json={"error": {"message": "boom"}})
+        return original(request)
+
+    server.handler = handler
+    return server
+
+
+def test_failures_are_remembered_with_growing_backoff():
+    server, clock = failing_after(FakeOddsPapi(), fail_all=True), Clock()
+    client = make_client(server, clock=clock)
+    with pytest.raises(OddsPapiError, match="500"):
+        client.fixtures_for("betway")
+    assert server.count("/odds-by-tournaments") == 1
+
+    clock.t += timedelta(seconds=30)
+    with pytest.raises(OddsPapiError, match="failed recently"):
+        client.fixtures_for("betway")
+    assert server.count("/odds-by-tournaments") == 1          # no request: still backing off
+
+    clock.t += timedelta(seconds=31)                           # 1 minute passed
+    with pytest.raises(OddsPapiError):
+        client.fixtures_for("betway")
+    assert server.count("/odds-by-tournaments") == 2          # retried, failed again: 2 min now
+
+    clock.t += timedelta(seconds=90)
+    with pytest.raises(OddsPapiError, match="failed recently"):
+        client.fixtures_for("betway")
+    assert server.count("/odds-by-tournaments") == 2
+    clock.t += timedelta(seconds=31)
+    with pytest.raises(OddsPapiError):
+        client.fixtures_for("betway")
+    assert server.count("/odds-by-tournaments") == 3
+
+
+def test_failed_batch_does_not_throw_away_the_batches_that_worked():
+    server, clock = failing_after(FakeOddsPapi(), fail_batches={"6,7"}), Clock()
+    client = make_client(server, clock=clock, ids=[1, 2, 3, 4, 5, 6, 7])
+    fixtures = client.fixtures_for("betway")
+    assert [f.fixture_id for f in fixtures] == ["f2", "f1", "f3"]   # from the batch that worked
+    calls = server.count("/odds-by-tournaments")
+    assert calls == 2
+    client.fixtures_for("betway")                                    # batch 1 cached, batch 2 backing off
+    assert server.count("/odds-by-tournaments") == calls
+
+
+def test_out_of_date_odds_are_used_while_oddspapi_is_failing():
+    server, clock = FakeOddsPapi(), Clock()
+    client = make_client(server, clock=clock)
+    first = client.fixtures_for("betway")
+    failing_after(server, fail_all=True)
+    clock.t += timedelta(seconds=301)
+    assert client.fixtures_for("betway") == first                    # stale, but available
+    clock.t += timedelta(seconds=10)
+    client.fixtures_for("betway")
+    assert server.count("/odds-by-tournaments") == 2                 # failure remembered
+
+
+def test_one_company_refreshing_does_not_block_another():
+    import threading
+    server = FakeOddsPapi()
+    release, started = threading.Event(), threading.Event()
+    original = server.handler
+
+    def handler(request):
+        if dict(request.url.params).get("bookmaker") == "1xbet":
+            started.set()
+            release.wait(5)                  # 1xBet's refresh hangs until we let it go
+        return original(request)
+
+    server.handler = handler
+    client = make_client(server)
+    client.fixtures_for("betway")            # betway now cached (markets + names too)
+    worker = threading.Thread(target=client.fixtures_for, args=("1xbet",))
+    worker.start()
+    assert started.wait(5)
+    done = threading.Event()
+    threading.Thread(target=lambda: (client.fixtures_for("betway"), done.set())).start()
+    assert done.wait(2), "cached company was blocked by another company's refresh"
+    release.set()
+    worker.join(5)

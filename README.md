@@ -302,6 +302,52 @@ retried briefly; daily or credit limits are reported straight away.
 Neither service has been tried with a real key yet: both were built from their public docs
 (26 Nov 2026) and tested against fake responses in `tests/test_real_codes.py`.
 
+## Protecting the paid services
+
+Every conversion through BetRelay or ManageBetCodes costs quota or credits, and
+`POST /api/convert` needs no login, so the backend limits it:
+
+| Protection | Default | Setting |
+|---|---|---|
+| Per visitor | 3 conversions/minute, 20/hour | `CROSSOVER_CONVERSION_LIMIT_PER_MINUTE`, `..._PER_HOUR` |
+| BetRelay caps | 5 successful conversions/day, 50/month | `CROSSOVER_BETRELAY_DAILY_CAP`, `..._MONTHLY_CAP` |
+| ManageBetCodes caps | 2/day, 2/month (= the 5 free credits) | `CROSSOVER_MBC_DAILY_CAP`, `..._MONTHLY_CAP` |
+| Success-only cache | 10 minutes | `CROSSOVER_CONVERSION_CACHE_TTL` |
+
+- **Per visitor:** only requests that would reach a paid service count. Refused pairs, practice
+  codes and cache hits are free. Over the limit: HTTP 429 with `Retry-After`. Kept in memory (one
+  server process).
+- **Caps:** a slot is reserved in the database *before* calling a service (one atomic update, so
+  parallel requests can't overshoot) and given back if the call fails, so only successes count.
+  Days and months are in UTC. A capped service is skipped (the next one is tried); if all are
+  capped, users see "Conversions are paused… Try again later." (HTTP 503).
+- **Cache:** the same code for the same pair within 10 minutes is answered from memory, without
+  calling anyone. Failures are never cached. ManageBetCodes also gets a duplicate-request key built
+  from the pair, the code and a 10-minute window, so a repeated request isn't billed twice.
+- Raise the caps in `backend/.env` when you buy more credits or a higher plan.
+
+OddsPapi has its own monthly cap (`CROSSOVER_ODDSPAPI_MONTHLY_REQUEST_LIMIT`). A failed refresh is
+remembered and only retried after 1 minute, doubling up to 30 minutes, so an outage doesn't burn
+the month's requests; league batches that worked are kept, and out-of-date odds are used meanwhile.
+
+## Deploying
+
+**The caps and usage counters live in the database, so it must survive restarts and redeploys.**
+The default (`sqlite:///./crossover.db`, a file inside the app folder) is fine on your own machine
+but is wiped on hosts that rebuild the app folder on every deploy. The backend logs a warning at
+startup when the database looks temporary. Use one of:
+
+- **A persistent disk/volume** (Render "Disk", Fly.io volume, Railway volume): mount it at e.g.
+  `/data` and set `CROSSOVER_DATABASE_URL=sqlite:////data/crossover.db` (four slashes = absolute
+  path). Run a single server process.
+- **Postgres** (most hosts offer a managed one): set `CROSSOVER_DATABASE_URL` to the URL the host
+  gives you, e.g. `postgres://user:password@host:5432/crossover`. The driver (`psycopg`) is
+  already in `requirements.txt`, and tables are created on first start.
+
+Also set `CROSSOVER_TRUSTED_PROXY_COUNT=1` on hosts that put a proxy/load balancer in front of the
+app (Render, Railway, Fly.io, Heroku…); otherwise every visitor looks like the proxy and shares one
+per-visitor limit. Put all keys in the host's environment settings, never in the repository.
+
 ## Testing status
 
 Last updated: 22 December 2026.

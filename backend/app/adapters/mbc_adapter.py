@@ -45,6 +45,15 @@ MBC_UNTESTED: dict[str, set[str]] = {
     "tz": set(),
 }
 MAX_RETRY_WAIT = 10.0  # only wait for a 429 if Retry-After asks for at most this long
+IDEMPOTENCY_WINDOW = 600  # seconds
+
+
+def idempotency_key(src: str, dst: str, code: str, now: float) -> str:
+    """Same (from, to, code) in the same 10-minute window -> same key."""
+    window = int(now // IDEMPOTENCY_WINDOW)
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"crossover:{src}:{dst}:{''.join(code.split()).upper()}:{window}"))
+
+
 NO_RETRY_CODES = {"api_quota_exhausted", "plan_quota_exhausted", "search_quota_exhausted"}
 
 
@@ -75,11 +84,13 @@ class MbcConverter:
     provider_name = "ManageBetCodes"
 
     def __init__(self, api_key: str, country: str, base_url: str = "https://api.managebetcodes.app/v1",
-                 http: httpx.Client | None = None, sleep: Callable[[float], None] = time.sleep):
+                 http: httpx.Client | None = None, sleep: Callable[[float], None] = time.sleep,
+                 clock: Callable[[], float] = time.time):
         self._key = api_key
         self.country = country.lower()
         self._http = http or httpx.Client(base_url=base_url, timeout=TIMEOUT)
         self._sleep = sleep
+        self._time = clock
 
     def __repr__(self) -> str:  # never show the key
         return f"MbcConverter(country={self.country!r}, configured={self.configured})"
@@ -104,8 +115,10 @@ class MbcConverter:
         res = post_with_backoff(
             self._http, "/convert", self.provider_name,
             json={"code": code, "from": src, "to": dst},
-            # Same Idempotency-Key on retries, so a retried request is never billed twice.
-            headers={"X-API-Key": self._key, "Idempotency-Key": str(uuid.uuid4())},
+            # Same key for the same conversion within IDEMPOTENCY_WINDOW (and on retries), so a
+            # repeated request is never billed twice.
+            headers={"X-API-Key": self._key,
+                     "Idempotency-Key": idempotency_key(src, dst, code, self._time())},
             retry_wait=_mbc_retry_wait, sleep=self._sleep)
 
         if res.status_code != 200:
