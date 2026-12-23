@@ -76,10 +76,11 @@ class BetRelayConverter:
 
     def convert_code(self, code: str, from_company: str, to_company: str) -> RealConversion:
         if not self.configured:
-            raise ConversionError(self.provider_name, "no API key set.")
+            raise ConversionError(self.provider_name, "no API key set.", not_charged=True)
         src, dst = self.slug_for(from_company), self.slug_for(to_company)
         if src is None or dst is None:
-            raise ConversionError(self.provider_name, f"doesn't support this pair in country {self.country!r}.")
+            raise ConversionError(self.provider_name, f"doesn't support this pair in country {self.country!r}.",
+                                  not_charged=True)
 
         res = post_with_backoff(
             self._http, "/convert", self.provider_name,
@@ -88,18 +89,22 @@ class BetRelayConverter:
             retry_wait=_betrelay_retry_wait, sleep=self._sleep)
 
         detail = _error_text(res).replace(self._key, "***") if res.status_code != 200 else ""
+        # BetRelay: 4xx answers (incl. 422 "failed conversion") don't use quota.
         if res.status_code == 401:
-            raise ConversionError(self.provider_name, "rejected the API key (check CROSSOVER_BETRELAY_API_KEY).")
+            raise ConversionError(self.provider_name, "rejected the API key (check CROSSOVER_BETRELAY_API_KEY).",
+                                  not_charged=True)
         if res.status_code == 403:
-            raise ConversionError(self.provider_name, f"refused the request: {detail}")
+            raise ConversionError(self.provider_name, f"refused the request: {detail}", not_charged=True)
         if res.status_code == 422:
-            raise ConversionError(self.provider_name, f"couldn't convert this code: {detail}")
+            raise ConversionError(self.provider_name, f"couldn't convert this code: {detail}", not_charged=True)
         if res.status_code == 429:
-            raise ConversionError(self.provider_name, f"usage limit reached ({detail}). Try again later.")
+            raise ConversionError(self.provider_name, f"usage limit reached ({detail}). Try again later.",
+                                  not_charged=True)
         if res.status_code >= 500:
             raise ConversionError(self.provider_name, f"is having problems (error {res.status_code}).")
         if res.status_code != 200:
-            raise ConversionError(self.provider_name, f"error {res.status_code}: {detail}")
+            raise ConversionError(self.provider_name, f"error {res.status_code}: {detail}",
+                                  not_charged=400 <= res.status_code < 500)
 
         try:
             data = (res.json() or {}).get("data") or {}

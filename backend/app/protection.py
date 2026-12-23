@@ -8,6 +8,7 @@ The persistent daily/monthly caps per service are db.DbProviderBudget.
 In-memory state is per server process: run one process (the default for uvicorn) or the
 per-visitor limit applies per process. The caps in the database are shared either way.
 """
+import ipaddress
 import threading
 import time
 from collections import OrderedDict, deque
@@ -18,14 +19,35 @@ from fastapi import Request
 from .adapters.code_converters import RealConversion
 
 
+def visitor_key(address: str) -> str | None:
+    """One key per visitor: IPv4 as is (IPv4-mapped IPv6 too); IPv6 grouped by its /64
+    network, since one connection usually gets a whole /64 to rotate through.
+    None if it isn't a valid IP address."""
+    try:
+        ip = ipaddress.ip_address(address.strip().strip("[]"))
+    except ValueError:
+        return None
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped:
+            return str(ip.ipv4_mapped)
+        return str(ipaddress.ip_network(f"{ip}/64", strict=False))
+    return str(ip)
+
+
 def client_ip(request: Request, trusted_proxies: int) -> str:
     """Behind N trusted proxies, the visitor is the N-th address from the right of
-    X-Forwarded-For (addresses further left can be faked by the visitor)."""
+    X-Forwarded-For, counting across ALL header lines (addresses further left can be faked by
+    the visitor). Invalid values fall back to the connection's own address."""
+    peer = request.client.host if request.client else ""
     if trusted_proxies > 0:
-        hops = [h.strip() for h in request.headers.get("x-forwarded-for", "").split(",") if h.strip()]
+        lines = request.headers.getlist("x-forwarded-for") if hasattr(request.headers, "getlist") \
+            else [request.headers.get("x-forwarded-for", "")]
+        hops = [h.strip() for h in ",".join(lines).split(",") if h.strip()]
         if len(hops) >= trusted_proxies:
-            return hops[-trusted_proxies]
-    return request.client.host if request.client else "unknown"
+            key = visitor_key(hops[-trusted_proxies])
+            if key is not None:
+                return key
+    return visitor_key(peer) or peer or "unknown"
 
 
 class VisitorLimiter:
@@ -73,7 +95,9 @@ class ConversionCache:
 
     @staticmethod
     def key(source: str, target: str, code: str) -> tuple[str, str, str]:
-        return source, target, "".join(code.split()).upper()
+        # Exactly the code sent to the services: codes may be case-sensitive, so "abc" and
+        # "ABC" must never share a cached result.
+        return source, target, code
 
     def get(self, source: str, target: str, code: str) -> RealConversion | None:
         if self.ttl <= 0:

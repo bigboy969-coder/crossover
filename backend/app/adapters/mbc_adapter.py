@@ -49,9 +49,9 @@ IDEMPOTENCY_WINDOW = 600  # seconds
 
 
 def idempotency_key(src: str, dst: str, code: str, now: float) -> str:
-    """Same (from, to, code) in the same 10-minute window -> same key."""
+    """Same (from, to, exact code sent) in the same 10-minute window -> same key."""
     window = int(now // IDEMPOTENCY_WINDOW)
-    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"crossover:{src}:{dst}:{''.join(code.split()).upper()}:{window}"))
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"crossover:{src}:{dst}:{code}:{window}"))
 
 
 NO_RETRY_CODES = {"api_quota_exhausted", "plan_quota_exhausted", "search_quota_exhausted"}
@@ -107,10 +107,11 @@ class MbcConverter:
 
     def convert_code(self, code: str, from_company: str, to_company: str) -> RealConversion:
         if not self.configured:
-            raise ConversionError(self.provider_name, "no API key set.")
+            raise ConversionError(self.provider_name, "no API key set.", not_charged=True)
         src, dst = self.slug_for(from_company), self.slug_for(to_company)
         if src is None or dst is None:
-            raise ConversionError(self.provider_name, f"doesn't support this pair in country {self.country!r}.")
+            raise ConversionError(self.provider_name, f"doesn't support this pair in country {self.country!r}.",
+                                  not_charged=True)
 
         res = post_with_backoff(
             self._http, "/convert", self.provider_name,
@@ -124,17 +125,18 @@ class MbcConverter:
         if res.status_code != 200:
             code_name, message = _error(res)
             message = message.replace(self._key, "***")
+            refused = 400 <= res.status_code < 500  # explicit refusal: no credits used
             if res.status_code == 401:
-                raise ConversionError(self.provider_name, "rejected the API key (check CROSSOVER_MBC_API_KEY).")
+                raise ConversionError(self.provider_name, "rejected the API key (check CROSSOVER_MBC_API_KEY).", not_charged=refused)
             if res.status_code == 429:
                 if code_name in NO_RETRY_CODES:
-                    raise ConversionError(self.provider_name, f"out of credits: {message}")
-                raise ConversionError(self.provider_name, "asked us to slow down. Try again in a minute.")
+                    raise ConversionError(self.provider_name, f"out of credits: {message}", not_charged=refused)
+                raise ConversionError(self.provider_name, "asked us to slow down. Try again in a minute.", not_charged=refused)
             if res.status_code == 422 and code_name == "invalid_code":
-                raise ConversionError(self.provider_name, "says this code doesn't exist, has expired or is settled.")
+                raise ConversionError(self.provider_name, "says this code doesn't exist, has expired or is settled.", not_charged=refused)
             if res.status_code >= 500:
                 raise ConversionError(self.provider_name, f"couldn't reach the bookmaker right now ({code_name or res.status_code}).")
-            raise ConversionError(self.provider_name, f"{code_name or res.status_code}: {message}")
+            raise ConversionError(self.provider_name, f"{code_name or res.status_code}: {message}", not_charged=refused)
 
         try:
             body = res.json()

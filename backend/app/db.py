@@ -6,6 +6,7 @@ host with a temporary disk, point CROSSOVER_DATABASE_URL at a persistent volume
 """
 import logging
 import threading
+from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from sqlalchemy import DateTime, Float, Integer, String, create_engine, select, update
@@ -141,12 +142,22 @@ class DbRequestBudget:
                 return False
 
 
+@dataclass(frozen=True)
+class Reservation:
+    """The exact day and month a slot was taken from (so release() undoes those, even after
+    midnight or the end of the month)."""
+    provider: str
+    day: str
+    month: str
+
+
 class DbProviderBudget:
     """Daily and monthly caps per paid service, stored in the database (survives restarts).
 
     reserve() takes a slot BEFORE the call (one atomic "add 1 only if under the cap" update per
-    period, so parallel requests can't overshoot); release() gives it back when the call fails,
-    so only successful conversions count.
+    period, so parallel requests can't overshoot) and returns a Reservation. release() gives that
+    exact slot back, and is only called when the service definitely didn't charge (see
+    ConversionError.not_charged); otherwise the slot stays counted (fail closed).
     """
 
     def __init__(self, caps: dict[str, tuple[int, int]], session_factory=None,
@@ -159,8 +170,8 @@ class DbProviderBudget:
         now = self._now()
         return now.strftime("d:%Y-%m-%d"), now.strftime("m:%Y-%m")
 
-    def reserve(self, provider: str) -> str | None:
-        """None = slot taken. Otherwise a short reason (shown to users) and nothing is taken."""
+    def reserve(self, provider: str) -> "Reservation | str":
+        """A Reservation (slot taken), or a short reason (shown to users) with nothing taken."""
         daily, monthly = self.caps.get(provider, (0, 0))
         day, month = self._periods()
         try:
@@ -182,23 +193,23 @@ class DbProviderBudget:
                         db.rollback()
                         return f"{label} conversion limit reached"
                 db.commit()
-                return None
+                return Reservation(provider, day, month)
         except Exception:  # noqa: BLE001 - if we can't count, don't spend money
             logging.getLogger("crossover").exception("Could not record %s usage", provider)
             return "usage couldn't be recorded"
 
-    def release(self, provider: str) -> None:
-        """Give back a slot taken by reserve() (the call failed, so nothing was spent)."""
+    def release(self, reservation: Reservation) -> None:
+        """Give back exactly the slot reserve() took (the call definitely didn't charge)."""
         try:
             with self._sessions() as db:
-                for period in self._periods():
+                for period in (reservation.day, reservation.month):
                     db.execute(update(ProviderUsage)
-                               .where(ProviderUsage.provider == provider,
+                               .where(ProviderUsage.provider == reservation.provider,
                                       ProviderUsage.period == period, ProviderUsage.count > 0)
                                .values(count=ProviderUsage.count - 1))
                 db.commit()
         except Exception:  # noqa: BLE001
-            logging.getLogger("crossover").exception("Could not release %s usage", provider)
+            logging.getLogger("crossover").exception("Could not release %s usage", reservation.provider)
 
     def used(self, provider: str) -> tuple[int, int]:
         """(used today, used this month)."""

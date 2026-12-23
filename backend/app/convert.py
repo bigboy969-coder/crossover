@@ -57,11 +57,12 @@ class RealAttempt:
 
 
 class ProviderBudget(Protocol):
-    def reserve(self, provider: str) -> str | None:
-        """Take one slot under the service's caps; None = OK, else the reason it's refused."""
+    def reserve(self, provider: str):
+        """Take one slot under the service's caps. Returns a reservation, or a str reason
+        when the service is over a cap (nothing taken)."""
 
-    def release(self, provider: str) -> None:
-        """Give back a slot when the call failed (nothing was spent)."""
+    def release(self, reservation) -> None:
+        """Give back exactly that slot (the call definitely didn't charge)."""
 
 
 TOTAL_TIMEOUT_SECONDS = 75.0  # all services together (each one has its own 30 s limit)
@@ -87,22 +88,23 @@ def convert_real(code: str, from_company: str, to_company: str,
                         from_company, to_company, c.provider_name)
             break
         tried.append(c.provider_name)
+        reservation = None
         if budget is not None:
-            refused = budget.reserve(c.provider)
-            if refused:
+            reservation = budget.reserve(c.provider)
+            if isinstance(reservation, str):
                 log.warning("External conversion %s->%s: %s skipped: %s", from_company, to_company,
-                            c.provider_name, refused)
-                errors.append(f"{c.provider_name}: {refused}.")
+                            c.provider_name, reservation)
+                errors.append(f"{c.provider_name}: {reservation}.")
                 limited_count += 1
                 continue
         log.info("External conversion %s->%s: trying %s", from_company, to_company, c.provider_name)
         try:
             result = c.convert_code(code, from_company, to_company)
-        except BaseException as e:
-            if budget is not None:
-                budget.release(c.provider)  # failed: nothing was spent
-            if not isinstance(e, ConversionError):
-                raise
+        except ConversionError as e:
+            # Only give the slot back when the service definitely didn't charge. Timeouts,
+            # 5xx and unreadable answers keep it counted (fail closed).
+            if budget is not None and e.not_charged:
+                budget.release(reservation)
             log.warning("External conversion %s->%s: %s failed: %s", from_company, to_company,
                         c.provider_name, e.reason)
             errors.append(str(e))

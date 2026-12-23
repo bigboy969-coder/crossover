@@ -65,12 +65,17 @@ def describe_failure(item) -> str:
 
 
 class ConversionError(Exception):
-    """A service couldn't convert. The message is safe to show and never contains the key."""
+    """A service couldn't convert. The message is safe to show and never contains the key.
 
-    def __init__(self, provider_name: str, message: str):
+    not_charged=True only when the service definitely didn't charge (nothing was sent, the
+    connection was never made, or it explicitly refused with a 4xx). Otherwise (timeouts,
+    5xx, unreadable answers) it may have charged, so the cap slot is kept."""
+
+    def __init__(self, provider_name: str, message: str, not_charged: bool = False):
         super().__init__(f"{provider_name}: {message}")
         self.provider_name = provider_name
         self.reason = message
+        self.not_charged = not_charged
 
 
 class CodeConverter(Protocol):
@@ -103,6 +108,9 @@ def post_with_backoff(
     for attempt in range(1, max_attempts + 1):
         try:
             res = http.post(path, json=json, headers=headers)
+        except (httpx.ConnectError, httpx.ConnectTimeout):
+            # The request never reached the service: nothing can have been charged.
+            raise ConversionError(provider_name, "couldn't be reached.", not_charged=True) from None
         except httpx.TimeoutException:
             raise ConversionError(provider_name, "didn't answer in time.") from None
         except httpx.HTTPError:

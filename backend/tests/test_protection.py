@@ -13,9 +13,9 @@ from app import main
 from app.adapters.code_converters import ConversionError, RealConversion
 from app.adapters.mbc_adapter import idempotency_key
 from app.config import settings
-from app.db import (Base, DbProviderBudget, ProviderUsage, SessionLocal, database_is_temporary,
-                    make_engine, normalize_database_url)
-from app.protection import ConversionCache, VisitorLimiter, client_ip
+from app.db import (Base, DbProviderBudget, ProviderUsage, Reservation, SessionLocal,
+                    database_is_temporary, make_engine, normalize_database_url)
+from app.protection import ConversionCache, VisitorLimiter, client_ip, visitor_key
 
 from .test_converters import FakeMbc, catalog
 from .test_real_codes import MBC_KEY, Recorder, Stub, mbc
@@ -56,6 +56,42 @@ class FakeRequest:
         self.headers = {"x-forwarded-for": xff} if xff else {}
 
 
+class MultiHeaders:
+    """Headers object with several X-Forwarded-For lines, like Starlette's."""
+
+    def __init__(self, lines):
+        self.lines = lines
+
+    def getlist(self, name):
+        return self.lines if name == "x-forwarded-for" else []
+
+    def get(self, name, default=None):
+        return self.lines[0] if self.lines else default
+
+
+def test_client_ip_counts_across_all_header_lines():
+    req = FakeRequest("10.0.0.1")
+    req.headers = MultiHeaders(["6.6.6.6", "1.2.3.4"])   # visitor sent one line, proxy appended one
+    assert client_ip(req, 1) == "1.2.3.4"
+
+
+def test_client_ip_ignores_invalid_values():
+    assert client_ip(FakeRequest("10.0.0.1", "not-an-ip"), 1) == "10.0.0.1"
+    assert client_ip(FakeRequest("10.0.0.1", "1.2.3.4, <script>"), 1) == "10.0.0.1"
+
+
+def test_ipv6_visitors_are_grouped_by_their_64_network():
+    a, b = visitor_key("2001:db8:1:2::1"), visitor_key("2001:db8:1:2:ffff::9")
+    assert a == b == "2001:db8:1:2::/64"
+    assert visitor_key("2001:db8:1:3::1") != a
+    assert visitor_key("::ffff:1.2.3.4") == "1.2.3.4"          # IPv4 written as IPv6
+    assert visitor_key("garbage") is None
+    lim = VisitorLimiter([(3, 60)])
+    for i in range(3):
+        assert lim.hit(visitor_key(f"2001:db8:1:2::{i + 1}")) is None
+    assert lim.hit(visitor_key("2001:db8:1:2::99")) is not None  # rotating within /64 doesn't help
+
+
 def test_client_ip_trusts_forwarded_for_only_behind_proxies():
     req = FakeRequest("10.0.0.1", "6.6.6.6, 1.2.3.4")   # visitor faked 6.6.6.6; proxy added 1.2.3.4
     assert client_ip(req, 0) == "10.0.0.1"              # no proxy: ignore the header
@@ -69,8 +105,9 @@ def test_cache_keeps_successes_for_a_short_time():
     clock = Tick()
     cache = ConversionCache(600, clock=clock)
     r = RealConversion("managebetcodes", "ManageBetCodes", "NEW1")
-    cache.put("sportybet", "1xbet", " ab12 cd ", r)
+    cache.put("sportybet", "1xbet", "AB12CD", r)
     assert cache.get("sportybet", "1xbet", "AB12CD") is r
+    assert cache.get("sportybet", "1xbet", "ab12cd") is None   # codes may be case-sensitive
     assert cache.get("1xbet", "sportybet", "AB12CD") is None
     clock.t += 600
     assert cache.get("sportybet", "1xbet", "AB12CD") is None
@@ -88,23 +125,40 @@ def test_daily_and_monthly_caps(tmp_path):
     day = datetime(2030, 1, 1, tzinfo=timezone.utc)
     clock = type("C", (), {"t": day, "__call__": lambda self: self.t})()
     budget, _ = file_budget(tmp_path, {"betrelay": (2, 3)}, clock)
-    assert budget.reserve("betrelay") is None and budget.reserve("betrelay") is None
+    assert isinstance(budget.reserve("betrelay"), Reservation)
+    assert isinstance(budget.reserve("betrelay"), Reservation)
     assert budget.reserve("betrelay") == "daily conversion limit reached"
     clock.t = day + timedelta(days=1)
-    assert budget.reserve("betrelay") is None
+    assert isinstance(budget.reserve("betrelay"), Reservation)
     assert budget.reserve("betrelay") == "monthly conversion limit reached"
     assert budget.used("betrelay") == (1, 3)
     clock.t = datetime(2030, 2, 1, tzinfo=timezone.utc)
-    assert budget.reserve("betrelay") is None
+    assert isinstance(budget.reserve("betrelay"), Reservation)
 
 
 def test_failed_calls_give_their_slot_back(tmp_path):
     budget, _ = file_budget(tmp_path, {"managebetcodes": (1, 1)}, lambda: datetime(2030, 1, 1, tzinfo=timezone.utc))
-    assert budget.reserve("managebetcodes") is None
-    budget.release("managebetcodes")
+    slot = budget.reserve("managebetcodes")
+    budget.release(slot)
     assert budget.used("managebetcodes") == (0, 0)
-    assert budget.reserve("managebetcodes") is None
+    assert isinstance(budget.reserve("managebetcodes"), Reservation)
     assert budget.reserve("managebetcodes") == "daily conversion limit reached"
+
+
+def test_release_undoes_the_exact_day_it_reserved(tmp_path):
+    """Reserved at 23:59 on 31 Jan, released after midnight: January's counts go back down,
+    1 February's (which never had that slot) stay untouched."""
+    clock = type("C", (), {"t": datetime(2030, 1, 31, 23, 59, tzinfo=timezone.utc),
+                           "__call__": lambda self: self.t})()
+    budget, _ = file_budget(tmp_path, {"betrelay": (5, 50)}, clock)
+    slot = budget.reserve("betrelay")
+    clock.t = datetime(2030, 2, 1, 0, 1, tzinfo=timezone.utc)
+    other = budget.reserve("betrelay")                 # a real slot on 1 February
+    budget.release(slot)
+    assert budget.used("betrelay") == (1, 1)            # February's slot is intact
+    clock.t = datetime(2030, 1, 31, 12, 0, tzinfo=timezone.utc)
+    assert budget.used("betrelay") == (0, 0)            # January back to zero
+    assert other.day == "d:2030-02-01"
 
 
 def test_caps_survive_a_restart(tmp_path):
@@ -126,8 +180,9 @@ def test_parallel_requests_never_overshoot_a_cap(tmp_path):
         t.start()
     for t in threads:
         t.join()
-    assert results.count(None) <= 5
-    assert budget.used("betrelay")[0] == results.count(None)
+    taken = sum(isinstance(r, Reservation) for r in results)
+    assert 0 < taken <= 5
+    assert budget.used("betrelay")[0] == taken
 
 
 def test_unknown_provider_has_no_budget(tmp_path):
@@ -155,7 +210,8 @@ def test_postgres_urls_build_an_engine_without_connecting():
 def test_idempotency_key_is_stable_within_ten_minutes():
     t = 1_800_000_000.0
     k = idempotency_key("sportybet_tz", "onexbet_tz", "AB12CD", t)
-    assert idempotency_key("sportybet_tz", "onexbet_tz", " ab12cd ", t + 1) == k
+    assert idempotency_key("sportybet_tz", "onexbet_tz", "AB12CD", t + 1) == k
+    assert idempotency_key("sportybet_tz", "onexbet_tz", "ab12cd", t) != k   # exact code sent
     assert idempotency_key("sportybet_tz", "onexbet_tz", "AB12CD", t + 600) != k
     assert idempotency_key("sportybet_tz", "betway_tz", "AB12CD", t) != k
 
@@ -230,6 +286,75 @@ def test_cache_hits_are_free_and_not_counted(client, strict, monkeypatch):
     with SessionLocal() as db:
         rows = {(r.provider, r.period[:1]): r.count for r in db.scalars(select(ProviderUsage))}
     assert rows == {("managebetcodes", "d"): 1, ("managebetcodes", "m"): 1}
+
+
+def test_timeouts_keep_the_slot_counted(client, strict, monkeypatch):
+    """The service may have charged before timing out, so the cap slot is NOT given back."""
+    class Timeout(ProviderStub):
+        def convert_code(self, code, a, b):
+            self.calls += 1
+            raise ConversionError(self.provider_name, "didn't answer in time.")  # not_charged=False
+
+    svc = Timeout()
+    use(monkeypatch, svc)
+    assert post(client).status_code == 422
+    with SessionLocal() as db:
+        assert {r.count for r in db.scalars(select(ProviderUsage))} == {1}
+
+
+def test_unexpected_errors_keep_the_slot_counted(client, strict, monkeypatch):
+    class Broken(ProviderStub):
+        def convert_code(self, code, a, b):
+            raise RuntimeError("bug")
+
+    use(monkeypatch, Broken())
+    with pytest.raises(RuntimeError):
+        post(client)
+    with SessionLocal() as db:
+        assert {r.count for r in db.scalars(select(ProviderUsage))} == {1}
+
+
+def test_connection_never_made_gives_the_slot_back():
+    from app.adapters.betrelay_adapter import BetRelayConverter
+
+    def refused(request):
+        raise httpx.ConnectError("refused", request=request)
+    c = BetRelayConverter("br_test_x", "tz",
+                          http=httpx.Client(base_url="https://br.test", transport=httpx.MockTransport(refused)))
+    with pytest.raises(ConversionError) as err:
+        c.convert_code("AB12CD", "sportybet", "1xbet")
+    assert err.value.not_charged is True
+
+    def slow(request):
+        raise httpx.ReadTimeout("slow", request=request)
+    c = BetRelayConverter("br_test_x", "tz",
+                          http=httpx.Client(base_url="https://br.test", transport=httpx.MockTransport(slow)))
+    with pytest.raises(ConversionError) as err:
+        c.convert_code("AB12CD", "sportybet", "1xbet")
+    assert err.value.not_charged is False
+
+
+@pytest.mark.parametrize("status, not_charged", [(422, True), (401, True), (429, True), (502, False), (500, False)])
+def test_mbc_only_explicit_refusals_are_not_charged(status, not_charged):
+    rec = Recorder(httpx.Response(status, json={"error": {"code": "x", "message": "m"}}))
+    with pytest.raises(ConversionError) as err:
+        mbc(rec).convert_code("AB12CD", "sportybet", "1xbet")
+    assert err.value.not_charged is not_charged
+
+
+def test_mbc_unreadable_success_keeps_the_slot():
+    rec = Recorder(httpx.Response(200, json={"success": False}))
+    with pytest.raises(ConversionError) as err:
+        mbc(rec).convert_code("AB12CD", "sportybet", "1xbet")
+    assert err.value.not_charged is False
+
+
+def test_cache_does_not_mix_up_letter_case(client, strict, monkeypatch):
+    svc = ProviderStub()
+    use(monkeypatch, svc)
+    assert post(client, code="AB12CD").status_code == 200
+    assert post(client, code="ab12cd").status_code == 200
+    assert svc.calls == 2
 
 
 def test_failures_are_not_cached_and_not_counted(client, strict, monkeypatch):

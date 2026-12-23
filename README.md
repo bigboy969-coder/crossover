@@ -316,13 +316,18 @@ Every conversion through BetRelay or ManageBetCodes costs quota or credits, and
 
 - **Per visitor:** only requests that would reach a paid service count. Refused pairs, practice
   codes and cache hits are free. Over the limit: HTTP 429 with `Retry-After`. Kept in memory (one
-  server process).
+  server process). Visitors are told apart by IP address: IPv6 addresses are grouped by their /64
+  network (one connection usually has a whole /64), and behind proxies only the address added by
+  your own proxy is trusted.
 - **Caps:** a slot is reserved in the database *before* calling a service (one atomic update, so
-  parallel requests can't overshoot) and given back if the call fails, so only successes count.
+  parallel requests can't overshoot). It's given back only when the service definitely didn't
+  charge: the connection was never made, or it explicitly refused (a 4xx answer). Timeouts,
+  server errors and unreadable answers keep the slot counted, in case the service charged.
+  Giving a slot back undoes exactly the day and month it was taken from.
   Days and months are in UTC. A capped service is skipped (the next one is tried); if all are
   capped, users see "Conversions are paused… Try again later." (HTTP 503).
-- **Cache:** the same code for the same pair within 10 minutes is answered from memory, without
-  calling anyone. Failures are never cached. ManageBetCodes also gets a duplicate-request key built
+- **Cache:** exactly the same code (letter case included) for the same pair within 10 minutes
+  is answered from memory, without calling anyone. Failures are never cached. ManageBetCodes also gets a duplicate-request key built
   from the pair, the code and a 10-minute window, so a repeated request isn't billed twice.
 - Raise the caps in `backend/.env` when you buy more credits or a higher plan.
 

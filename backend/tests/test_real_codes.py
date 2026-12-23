@@ -230,8 +230,8 @@ class Stub:
 
     def convert_code(self, code, a, b):
         self.calls += 1
-        if not self.ok:
-            raise ConversionError(self.provider_name, "couldn't convert this code: nope.")
+        if not self.ok:  # an explicit refusal (like a 4xx): nothing was charged
+            raise ConversionError(self.provider_name, "couldn't convert this code: nope.", not_charged=True)
         return RealConversion(self.provider, self.provider_name, f"{self.provider_name.upper()}-1",
                               converted=2, skipped=0, source_total_odds=4.0, target_total_odds=4.2)
 
