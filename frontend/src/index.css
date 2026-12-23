@@ -1,0 +1,12 @@
+@import "tailwindcss";
+
+/* Dark mode follows a "dark" class on <html> (set by the theme toggle). */
+@custom-variant dark (&:where(.dark, .dark *));
+
+html {
+  -webkit-tap-highlight-color: transparent;
+}
+
+body {
+  @apply bg-stone-100 text-stone-900 antialiased dark:bg-stone-950 dark:text-stone-100;
+}

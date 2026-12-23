@@ -1,0 +1,23 @@
+# Secrets and local settings: never commit these
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+
+# Local database
+*.db
+*.sqlite3
+
+# Node / Vite
+node_modules/
+dist/
+
+# Editors and OS
+.DS_Store
+.vscode/
+.idea/
