@@ -61,9 +61,9 @@ services:
         value: "1"
       # Spending protection (successful conversions per UTC day / month; per visitor).
       - key: CROSSOVER_MBC_DAILY_CAP
-        value: "2"
+        value: "20"
       - key: CROSSOVER_MBC_MONTHLY_CAP
-        value: "2"
+        value: "200"
       - key: CROSSOVER_BETRELAY_DAILY_CAP
         value: "5"
       - key: CROSSOVER_BETRELAY_MONTHLY_CAP

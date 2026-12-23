@@ -45,6 +45,14 @@ def test_caps_are_set():
         assert int(e[key]["value"]) > 0
 
 
+def test_managebetcodes_caps():
+    e = env(API)
+    assert e["CROSSOVER_MBC_DAILY_CAP"]["value"] == "20"
+    assert e["CROSSOVER_MBC_MONTHLY_CAP"]["value"] == "200"
+    for service in ("MBC", "BETRELAY"):
+        assert int(e[f"CROSSOVER_{service}_DAILY_CAP"]["value"]) <= int(e[f"CROSSOVER_{service}_MONTHLY_CAP"]["value"])
+
+
 def test_secrets_are_never_in_the_file():
     for key in ("CROSSOVER_MBC_API_KEY", "CROSSOVER_BETRELAY_API_KEY", "CROSSOVER_ODDSPAPI_KEY"):
         entry = env(API)[key]

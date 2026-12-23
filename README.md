@@ -311,7 +311,7 @@ Every conversion through BetRelay or ManageBetCodes costs quota or credits, and
 |---|---|---|
 | Per visitor | 3 conversions/minute, 20/hour | `CROSSOVER_CONVERSION_LIMIT_PER_MINUTE`, `..._PER_HOUR` |
 | BetRelay caps | 5 successful conversions/day, 50/month | `CROSSOVER_BETRELAY_DAILY_CAP`, `..._MONTHLY_CAP` |
-| ManageBetCodes caps | 2/day, 2/month (= the 5 free credits) | `CROSSOVER_MBC_DAILY_CAP`, `..._MONTHLY_CAP` |
+| ManageBetCodes caps | 2/day, 2/month (= the 5 free credits); **20/day, 200/month on Render** (`render.yaml`) | `CROSSOVER_MBC_DAILY_CAP`, `..._MONTHLY_CAP` |
 | Success-only cache | 10 minutes | `CROSSOVER_CONVERSION_CACHE_TTL` |
 
 - **Per visitor:** only requests that would reach a paid service count. Refused pairs, practice
