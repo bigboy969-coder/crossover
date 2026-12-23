@@ -335,23 +335,50 @@ OddsPapi has its own monthly cap (`CROSSOVER_ODDSPAPI_MONTHLY_REQUEST_LIMIT`). A
 remembered and only retried after 1 minute, doubling up to 30 minutes, so an outage doesn't burn
 the month's requests; league batches that worked are kept, and out-of-date odds are used meanwhile.
 
-## Deploying
+## Deploying to Render (free plan)
 
-**The caps and usage counters live in the database, so it must survive restarts and redeploys.**
-The default (`sqlite:///./crossover.db`, a file inside the app folder) is fine on your own machine
-but is wiped on hosts that rebuild the app folder on every deploy. The backend logs a warning at
-startup when the database looks temporary. Use one of:
+`render.yaml` sets up everything as a Render **Blueprint**: a free Postgres database
+(`crossover-db`), the API (`crossover-api`, FastAPI) and the website (`crossover-web`, static
+React build), all in Frankfurt except the static site, which Render serves from its CDN.
 
-- **A persistent disk/volume** (Render "Disk", Fly.io volume, Railway volume): mount it at e.g.
-  `/data` and set `CROSSOVER_DATABASE_URL=sqlite:////data/crossover.db` (four slashes = absolute
-  path). Run a single server process.
-- **Postgres** (most hosts offer a managed one): set `CROSSOVER_DATABASE_URL` to the URL the host
-  gives you, e.g. `postgres://user:password@host:5432/crossover`. The driver (`psycopg`) is
-  already in `requirements.txt`, and tables are created on first start.
+1. Push this repo to GitHub (already done), then in Render: **New > Blueprint**, pick the repo.
+2. Render asks for the secret values (they're `sync: false`, never stored in git):
+   `CROSSOVER_MBC_API_KEY`, `CROSSOVER_BETRELAY_API_KEY`, and optionally `CROSSOVER_ODDSPAPI_KEY`.
+3. Wait for all three to deploy, then open the `crossover-web` URL.
 
-Also set `CROSSOVER_TRUSTED_PROXY_COUNT=1` on hosts that put a proxy/load balancer in front of the
-app (Render, Railway, Fly.io, Heroku…); otherwise every visitor looks like the proxy and shares one
-per-visitor limit. Put all keys in the host's environment settings, never in the repository.
+What `render.yaml` configures:
+- **Postgres for the caps and cache.** `DATABASE_URL` comes from the database; the usage caps,
+  usage counters and the conversion cache are stored there, so restarts and redeploys don't reset
+  them. `CROSSOVER_REQUIRE_PERSISTENT_DATABASE=true` makes the API refuse to start without it.
+- **Normal mode:** `CROSSOVER_DEMO_MODE=false`, `CROSSOVER_CONVERSION_BACKEND=managebetcodes`
+  (BetRelay is the fallback), Tanzania, the caps and per-visitor limits.
+- **API URL and allowed origins:** the website gets the API's address as `VITE_API_BASE_URL` (at
+  build time), and the API only accepts browser calls from the website's address
+  (`CROSSOVER_CORS_ORIGINS`). Both are filled in from Render's service URLs; both also accept a
+  bare host like `crossover-api.onrender.com`. If you add a custom domain, update them in the
+  Render Dashboard (and redeploy the website after changing `VITE_API_BASE_URL`).
+- **Visitor addresses:** uvicorn runs with `--no-proxy-headers` and
+  `CROSSOVER_TRUSTED_PROXY_COUNT=1`, so only the address added by Render's proxy is trusted and
+  visitors can't fake theirs.
+
+**Free plan limits to know about** (Render docs, December 2026):
+- **The free Postgres expires 30 days after it's created.** You then have 14 days to upgrade;
+  after that Render deletes it, with all usage counts and cached conversions, and free Postgres has
+  no backups. Upgrade the database (or create a new one and update `DATABASE_URL`) before then.
+  Only one free Postgres per Render workspace.
+- The free API **sleeps after 15 minutes without traffic** and takes about a minute to wake. The
+  website waits up to 90 seconds for the first answer and says it may be waking up.
+- The per-visitor limit is kept in memory, so a restart or sleep resets it (it only ever loosens
+  briefly). The caps are in Postgres and are not affected.
+
+**Elsewhere:** any host works if `DATABASE_URL` (or `CROSSOVER_DATABASE_URL`) points at Postgres
+(`postgres://…` or `postgresql://…`) or at a SQLite file on a persistent disk
+(`sqlite:////data/crossover.db`). Set `CROSSOVER_TRUSTED_PROXY_COUNT` to the number of proxies in
+front of the app.
+
+**Testing on real Postgres:** `backend/tests/test_postgres.py` runs the caps and cache tests on a
+real Postgres when `CROSSOVER_TEST_POSTGRES_URL` is set (it creates and drops its own tables, so use
+a throwaway database).
 
 ## Testing status
 

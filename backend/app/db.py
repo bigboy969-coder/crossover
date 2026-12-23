@@ -1,4 +1,5 @@
-"""Database: tables team_aliases, unmatched_picks, oddspapi_usage and provider_usage.
+"""Database: tables team_aliases, unmatched_picks, oddspapi_usage, provider_usage and
+conversion_cache.
 
 The usage tables hold the spending caps, so they must survive restarts and redeploys: on a
 host with a temporary disk, point CROSSOVER_DATABASE_URL at a persistent volume
@@ -9,7 +10,7 @@ import threading
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-from sqlalchemy import DateTime, Float, Integer, String, create_engine, select, update
+from sqlalchemy import DateTime, Float, Integer, String, Text, create_engine, delete, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -63,6 +64,17 @@ class ProviderUsage(Base):
     provider: Mapped[str] = mapped_column(String(40), primary_key=True)
     period: Mapped[str] = mapped_column(String(12), primary_key=True)
     count: Mapped[int] = mapped_column(Integer, default=0)
+
+
+class ConversionCacheRow(Base):
+    """A successful real-code conversion, reused until expires_at (Unix seconds)."""
+    __tablename__ = "conversion_cache"
+
+    source: Mapped[str] = mapped_column(String(40), primary_key=True)
+    target: Mapped[str] = mapped_column(String(40), primary_key=True)
+    code: Mapped[str] = mapped_column(String(64), primary_key=True)  # exactly as sent
+    result: Mapped[str] = mapped_column(Text)                        # RealConversion as JSON
+    expires_at: Mapped[float] = mapped_column(Float, index=True)
 
 
 def normalize_database_url(url: str) -> str:

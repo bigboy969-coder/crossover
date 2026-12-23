@@ -1,18 +1,41 @@
 """Settings, read from environment variables (or a .env file in backend/).
 
-Every variable starts with CROSSOVER_, e.g. CROSSOVER_DATABASE_URL.
+Every variable starts with CROSSOVER_, e.g. CROSSOVER_DATABASE_URL (the one exception: the
+database URL is also read from plain DATABASE_URL, as hosts like Render provide it).
 See backend/.env.example for the full list. All have safe defaults, so .env is optional.
 """
+from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def _origin(value: str) -> str:
+    """'crossover.onrender.com' -> 'https://crossover.onrender.com' (Render gives bare hosts)."""
+    value = value.strip().rstrip("/")
+    if value and "://" not in value:
+        value = "https://" + value
+    return value
 
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="CROSSOVER_", env_file=".env", extra="ignore")
 
-    database_url: str = "sqlite:///./crossover.db"
+    # Where the caps, usage counters and conversion cache are stored. Must survive restarts on
+    # a server: Postgres (Render) or a persistent volume. CROSSOVER_DATABASE_URL wins over
+    # DATABASE_URL when both are set.
+    database_url: str = Field(default="sqlite:///./crossover.db",
+                              validation_alias=AliasChoices("CROSSOVER_DATABASE_URL", "DATABASE_URL"))
+    # true = refuse to start if the database would be wiped by a restart (use on servers).
+    require_persistent_database: bool = False
+
+    @field_validator("database_url", mode="before")
+    @classmethod
+    def _blank_database_url_means_default(cls, value):
+        # An empty DATABASE_URL (e.g. a database link that isn't set up) = not set.
+        return value if isinstance(value, str) and value.strip() else "sqlite:///./crossover.db"
     # Two listings count as the same match if kickoffs differ by at most this much.
     kickoff_tolerance_minutes: int = 5
-    # Comma-separated list of web origins allowed to call the API from a browser.
+    # Comma-separated list of web origins allowed to call the API from a browser. A bare host
+    # such as "crossover.onrender.com" means https://crossover.onrender.com.
     cors_origins: str = "http://localhost:5173"
 
     # --- OddsPapi (real odds). Leave the key empty to keep every company in demo mode. ---
@@ -74,7 +97,7 @@ class Settings(BaseSettings):
 
     @property
     def cors_origin_list(self) -> list[str]:
-        return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
+        return [_origin(o) for o in self.cors_origins.split(",") if o.strip()]
 
     @property
     def oddspapi_tournament_id_list(self) -> list[int]:

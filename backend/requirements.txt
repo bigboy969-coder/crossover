@@ -7,3 +7,4 @@ psycopg[binary]==3.3.10  # Postgres, for hosting the usage caps in a persistent 
 
 # tests
 pytest==9.2.0
+PyYAML==6.0.3  # reads render.yaml in tests

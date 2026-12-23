@@ -101,16 +101,53 @@ def test_client_ip_trusts_forwarded_for_only_behind_proxies():
 
 # ---- cache ----------------------------------------------------------------------------------
 
-def test_cache_keeps_successes_for_a_short_time():
+def db_cache(tmp_path, ttl=600, clock=None):
+    engine = make_engine(f"sqlite:///{tmp_path}/cache.db")
+    Base.metadata.create_all(engine)
+    return ConversionCache(ttl, sessionmaker(bind=engine), clock=clock or Tick()), engine
+
+
+def test_cache_keeps_successes_for_a_short_time(tmp_path):
+    from app.adapters.code_converters import RealSelection
     clock = Tick()
-    cache = ConversionCache(600, clock=clock)
-    r = RealConversion("managebetcodes", "ManageBetCodes", "NEW1")
+    cache, _ = db_cache(tmp_path, clock=clock)
+    r = RealConversion("betrelay", "BetRelay", "NEW1", share_url="https://x.test/NEW1", converted=1,
+                       selections=[RealSelection("Simba", "Yanga", "1X2", "Home", 2.5, 2.6)],
+                       missing=["A v B"])
     cache.put("sportybet", "1xbet", "AB12CD", r)
-    assert cache.get("sportybet", "1xbet", "AB12CD") is r
-    assert cache.get("sportybet", "1xbet", "ab12cd") is None   # codes may be case-sensitive
+    assert cache.get("sportybet", "1xbet", "AB12CD") == r          # full round trip
+    assert cache.get("sportybet", "1xbet", "ab12cd") is None        # codes may be case-sensitive
     assert cache.get("1xbet", "sportybet", "AB12CD") is None
     clock.t += 600
     assert cache.get("sportybet", "1xbet", "AB12CD") is None
+
+
+def test_cache_survives_a_restart(tmp_path):
+    clock = Tick()
+    cache, engine = db_cache(tmp_path, clock=clock)
+    cache.put("sportybet", "1xbet", "AB12CD", RealConversion("managebetcodes", "ManageBetCodes", "N1"))
+    engine.dispose()                                                  # "restart"
+    again, _ = db_cache(tmp_path, clock=clock)
+    assert again.get("sportybet", "1xbet", "AB12CD").new_code == "N1"
+
+
+def test_expired_entries_are_cleaned_up(tmp_path):
+    from app.db import ConversionCacheRow
+    clock = Tick()
+    cache, engine = db_cache(tmp_path, ttl=10, clock=clock)
+    cache.put("a", "b", "OLD1", RealConversion("p", "P", "X"))
+    clock.t += 20
+    cache.put("a", "b", "NEW1", RealConversion("p", "P", "Y"))
+    with sessionmaker(bind=engine)() as db:
+        assert [r.code for r in db.scalars(select(ConversionCacheRow))] == ["NEW1"]
+
+
+def test_cache_database_problems_are_just_a_miss():
+    def broken():
+        raise RuntimeError("database down")
+    cache = ConversionCache(600, broken)
+    cache.put("a", "b", "C", RealConversion("p", "P", "X"))          # no exception
+    assert cache.get("a", "b", "C") is None
 
 
 # ---- daily / monthly caps in the database -------------------------------------------------
@@ -394,3 +431,35 @@ def test_refused_requests_do_not_use_the_visitor_limit(client, strict, monkeypat
         assert post(client, source="kingbet").status_code == 400     # unsupported pair
         assert post(client, code="SPB-5QQ3UA").status_code == 400    # practice code
     assert post(client).status_code == 200
+
+
+# ---- configuration for Render -------------------------------------------------------------
+
+def test_database_url_is_read_from_render_style_database_url(monkeypatch):
+    from app.config import Settings
+    monkeypatch.delenv("CROSSOVER_DATABASE_URL", raising=False)
+    monkeypatch.setenv("DATABASE_URL", "postgres://u:p@dpg-x/crossover")
+    assert Settings(_env_file=None).database_url == "postgres://u:p@dpg-x/crossover"
+    monkeypatch.setenv("CROSSOVER_DATABASE_URL", "sqlite:////data/c.db")   # explicit one wins
+    assert Settings(_env_file=None).database_url == "sqlite:////data/c.db"
+
+
+def test_allowed_origins_accept_bare_render_hosts():
+    from app.config import Settings
+    s = Settings(_env_file=None, cors_origins="crossover-web.onrender.com, http://localhost:5173/ ,")
+    assert s.cors_origin_list == ["https://crossover-web.onrender.com", "http://localhost:5173"]
+
+
+def test_server_refuses_to_start_on_a_temporary_database(monkeypatch):
+    from fastapi.testclient import TestClient
+    monkeypatch.setattr(settings, "require_persistent_database", True)
+    with pytest.raises(RuntimeError, match="DATABASE_URL"):
+        with TestClient(main.app):
+            pass
+
+
+def test_empty_database_url_falls_back_to_the_default(monkeypatch):
+    from app.config import Settings
+    monkeypatch.delenv("CROSSOVER_DATABASE_URL", raising=False)
+    monkeypatch.setenv("DATABASE_URL", "")
+    assert Settings(_env_file=None).database_url == "sqlite:///./crossover.db"

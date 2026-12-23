@@ -1,0 +1,114 @@
+# Render Blueprint for Crossover (free plan): Postgres + FastAPI web service + React static site.
+# Deploy: Render Dashboard > New > Blueprint > pick this repo. Render asks for the values marked
+# `sync: false` (API keys) when the Blueprint is first created; they are never stored in git.
+#
+# FREE PLAN LIMITS (Render docs, Dec 2026):
+# - The free Postgres database EXPIRES 30 days after creation (14-day grace period to upgrade),
+#   then Render deletes it with all data, and it has no backups. Usage caps and the conversion
+#   cache live there, so upgrade the database before day 30 to keep them.
+# - The free web service sleeps after 15 minutes without traffic; waking up takes about a minute.
+
+databases:
+  - name: crossover-db
+    plan: free
+    region: frankfurt          # closest Render region to Tanzania; must match the API's region
+    databaseName: crossover
+    user: crossover
+
+services:
+  # ---- API (FastAPI) ----------------------------------------------------------------------
+  - type: web
+    name: crossover-api
+    runtime: python
+    plan: free
+    region: frankfurt
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    # --no-proxy-headers: don't let uvicorn trust X-Forwarded-For from anyone (Render sets
+    # FORWARDED_ALLOW_IPS=*). Crossover reads only the address added by Render's proxy itself
+    # (CROSSOVER_TRUSTED_PROXY_COUNT=1), so visitors can't fake their address.
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT --no-proxy-headers
+    healthCheckPath: /api/health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.11
+      # Caps, usage counters and the conversion cache: kept in Postgres (Render's disk is wiped).
+      - key: DATABASE_URL
+        fromDatabase:
+          name: crossover-db
+          property: connectionString
+      - key: CROSSOVER_REQUIRE_PERSISTENT_DATABASE
+        value: "true"            # refuse to start without Postgres, so caps can't silently reset
+      - key: CROSSOVER_DEMO_MODE
+        value: "false"
+      - key: CROSSOVER_CONVERSION_BACKEND
+        value: managebetcodes    # try ManageBetCodes first, BetRelay as the fallback
+      - key: CROSSOVER_CONVERSION_COUNTRY
+        value: tz
+      # Browsers may only call the API from the static site's address.
+      - key: CROSSOVER_CORS_ORIGINS
+        fromService:
+          type: web
+          name: crossover-web
+          envVarKey: RENDER_EXTERNAL_URL
+      - key: CROSSOVER_TRUSTED_PROXY_COUNT
+        value: "1"
+      # Spending protection (successful conversions per UTC day / month; per visitor).
+      - key: CROSSOVER_MBC_DAILY_CAP
+        value: "2"
+      - key: CROSSOVER_MBC_MONTHLY_CAP
+        value: "2"
+      - key: CROSSOVER_BETRELAY_DAILY_CAP
+        value: "5"
+      - key: CROSSOVER_BETRELAY_MONTHLY_CAP
+        value: "50"
+      - key: CROSSOVER_CONVERSION_LIMIT_PER_MINUTE
+        value: "3"
+      - key: CROSSOVER_CONVERSION_LIMIT_PER_HOUR
+        value: "20"
+      - key: CROSSOVER_CONVERSION_CACHE_TTL
+        value: "600"
+      - key: CROSSOVER_SPORTYBET_ENABLED
+        value: "false"
+      # Secrets: entered in the Render Dashboard, never committed.
+      - key: CROSSOVER_MBC_API_KEY
+        sync: false
+      - key: CROSSOVER_BETRELAY_API_KEY
+        sync: false
+      - key: CROSSOVER_ODDSPAPI_KEY
+        sync: false              # optional: leave empty to skip real odds
+      - key: CROSSOVER_ODDSPAPI_TOURNAMENT_IDS
+        value: 2436,17,8,23,35,34,1054,7,1644,2112,1191,14864,358
+      - key: CROSSOVER_ODDSPAPI_CACHE_TTL
+        value: "21600"
+
+  # ---- Website (React + Vite, static) -----------------------------------------------------
+  - type: web
+    name: crossover-web
+    runtime: static
+    rootDir: frontend
+    buildCommand: npm ci && npm run build
+    staticPublishPath: ./dist
+    envVars:
+      - key: NODE_VERSION
+        value: 24.24.0
+      # The API's public URL, baked into the site at build time.
+      - key: VITE_API_BASE_URL
+        fromService:
+          type: web
+          name: crossover-api
+          envVarKey: RENDER_EXTERNAL_URL
+    routes:
+      - type: rewrite
+        source: /*
+        destination: /index.html
+    headers:
+      - path: /*
+        name: X-Frame-Options
+        value: DENY
+      - path: /*
+        name: X-Content-Type-Options
+        value: nosniff
+      - path: /*
+        name: Referrer-Policy
+        value: strict-origin-when-cross-origin

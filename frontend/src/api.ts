@@ -86,11 +86,20 @@ export type RealConversion = {
 
 export type RebuildResult = { new_code: string; new_total_odds: number };
 
-// Empty = same origin (Vite forwards /api to the backend in development).
-const BASE = import.meta.env.VITE_API_BASE_URL ?? "";
+/** Where the backend lives. Empty = same origin (Vite forwards /api to the backend in
+ *  development). On Render it's the API service's URL; a bare host gets https:// added. */
+export function apiBase(raw: string | undefined): string {
+  let value = (raw ?? "").trim().replace(/\/+$/, "");
+  if (value && !/^https?:\/\//.test(value)) value = `https://${value}`;
+  return value;
+}
+
+const BASE = apiBase(import.meta.env.VITE_API_BASE_URL);
 const TIMEOUT_MS = 20_000;
 // Real-code conversions ask outside services (up to ~30 s each, with a fallback).
 const CONVERT_TIMEOUT_MS = 75_000;
+// A sleeping Render free web service takes about a minute to wake up.
+const WAKE_UP_TIMEOUT_MS = 90_000;
 
 export class ApiError extends Error {}
 
@@ -175,5 +184,6 @@ export type ConvertersResult = {
 
 /** Which companies ManageBetCodes can convert from / to (public list, cached 1 h by the server). */
 export function getConverters(): Promise<ConvertersResult> {
-  return request("/api/converters");
+  // The first request after the server has been asleep can take about a minute.
+  return request("/api/converters", undefined, undefined, WAKE_UP_TIMEOUT_MS);
 }

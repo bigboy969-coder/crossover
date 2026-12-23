@@ -90,6 +90,11 @@ export function ConvertForm(p: Props) {
           codes haven&rsquo;t been confirmed yet, so check the new slip before betting.
         </p>
       )}
+      {p.supportState === "loading" && (
+        <p className="-mt-2 text-sm text-stone-600 dark:text-stone-400" aria-live="polite">
+          Loading bookmakers… If the server was asleep, this can take up to a minute.
+        </p>
+      )}
       {p.supportState === "error" && (
         <div role="alert" className="-mt-1 flex items-center justify-between gap-3 rounded-xl bg-red-50 px-3 py-2 text-sm text-red-900 dark:bg-red-950/60 dark:text-red-100">
           <span>Couldn&rsquo;t load the supported bookmakers. Try again later.</span>

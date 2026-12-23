@@ -1,22 +1,29 @@
 """Protecting the paid conversion services from overuse.
 
   VisitorLimiter   - per-visitor sliding windows (e.g. 3/minute and 20/hour), in memory
-  ConversionCache  - successful conversions reused for a short time (failures never cached)
+  ConversionCache  - successful conversions reused for a short time, stored in the database
   client_ip        - the visitor's address, trusting X-Forwarded-For only behind N proxies
 
 The persistent daily/monthly caps per service are db.DbProviderBudget.
-In-memory state is per server process: run one process (the default for uvicorn) or the
-per-visitor limit applies per process. The caps in the database are shared either way.
+The per-visitor limit is kept in memory, per server process (run one process; on Render's free
+plan a restart or sleep resets it, which only ever loosens it briefly). The caps and the cache
+are in the database, shared and permanent.
 """
 import ipaddress
+import json
+import logging
 import threading
 import time
 from collections import OrderedDict, deque
+from dataclasses import asdict
 from typing import Callable
 
 from fastapi import Request
+from sqlalchemy import delete
 
-from .adapters.code_converters import RealConversion
+from .adapters.code_converters import RealConversion, RealSelection
+
+log = logging.getLogger("crossover.protection")
 
 
 def visitor_key(address: str) -> str | None:
@@ -83,37 +90,55 @@ class VisitorLimiter:
 
 
 class ConversionCache:
-    """Successful conversions by (from, to, code) for `ttl` seconds."""
+    """Successful conversions by (from, to, exact code), kept in the DATABASE for `ttl` seconds,
+    so they survive restarts (e.g. Render's free web service sleeping). Failures are never stored.
+    A database problem just means a cache miss: it never blocks a conversion."""
 
-    MAX_ENTRIES = 1_000
-
-    def __init__(self, ttl_seconds: int, clock: Callable[[], float] = time.monotonic):
+    def __init__(self, ttl_seconds: int, session_factory=None, clock: Callable[[], float] = time.time):
         self.ttl = ttl_seconds
+        self._sessions = session_factory
         self._clock = clock
-        self._items: OrderedDict[tuple[str, str, str], tuple[float, RealConversion]] = OrderedDict()
-        self._lock = threading.Lock()
 
-    @staticmethod
-    def key(source: str, target: str, code: str) -> tuple[str, str, str]:
-        # Exactly the code sent to the services: codes may be case-sensitive, so "abc" and
-        # "ABC" must never share a cached result.
-        return source, target, code
+    def _session(self):
+        if self._sessions is None:
+            from .db import SessionLocal
+            self._sessions = SessionLocal
+        return self._sessions()
 
     def get(self, source: str, target: str, code: str) -> RealConversion | None:
         if self.ttl <= 0:
             return None
-        k = self.key(source, target, code)
-        with self._lock:
-            item = self._items.get(k)
-            if item is None or self._clock() >= item[0]:
-                self._items.pop(k, None)
-                return None
-            return item[1]
+        from .db import ConversionCacheRow
+        try:
+            with self._session() as db:
+                row = db.get(ConversionCacheRow, (source, target, code))
+                if row is None or self._clock() >= row.expires_at:
+                    return None
+                return _from_json(row.result)
+        except Exception:  # noqa: BLE001
+            log.exception("Conversion cache read failed")
+            return None
 
     def put(self, source: str, target: str, code: str, result: RealConversion) -> None:
         if self.ttl <= 0:
             return
-        with self._lock:
-            self._items[self.key(source, target, code)] = (self._clock() + self.ttl, result)
-            while len(self._items) > self.MAX_ENTRIES:
-                self._items.popitem(last=False)
+        from .db import ConversionCacheRow
+        now = self._clock()
+        try:
+            with self._session() as db:
+                db.execute(delete(ConversionCacheRow).where(ConversionCacheRow.expires_at <= now))
+                db.merge(ConversionCacheRow(source=source, target=target, code=code,
+                                            result=_to_json(result), expires_at=now + self.ttl))
+                db.commit()
+        except Exception:  # noqa: BLE001 - e.g. two identical requests at once: fine to skip
+            log.warning("Conversion cache write skipped", exc_info=True)
+
+
+def _to_json(r: RealConversion) -> str:
+    return json.dumps(asdict(r))
+
+
+def _from_json(text: str) -> RealConversion:
+    data = json.loads(text)
+    data["selections"] = [RealSelection(**s) for s in data.get("selections", [])]
+    return RealConversion(**data)

@@ -37,6 +37,10 @@ log = logging.getLogger("crossover")
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    if settings.require_persistent_database and database_is_temporary(settings.database_url):
+        raise RuntimeError(
+            "CROSSOVER_REQUIRE_PERSISTENT_DATABASE is on, but the database is temporary "
+            f"({settings.database_url.split('://')[0]}://…). Set DATABASE_URL to Postgres.")
     init_db()
     if database_is_temporary(settings.database_url):
         log.warning("The spending caps and usage counters are stored in %s, which a restart or "
