@@ -357,9 +357,17 @@ What `render.yaml` configures:
   (`CROSSOVER_CORS_ORIGINS`). Both are filled in from Render's service URLs; both also accept a
   bare host like `crossover-api.onrender.com`. If you add a custom domain, update them in the
   Render Dashboard (and redeploy the website after changing `VITE_API_BASE_URL`).
+- **Database closed to the internet:** `ipAllowList: []` blocks every outside connection; the API
+  connects over Render's private network (same region).
 - **Visitor addresses:** uvicorn runs with `--no-proxy-headers` and
-  `CROSSOVER_TRUSTED_PROXY_COUNT=1`, so only the address added by Render's proxy is trusted and
-  visitors can't fake theirs.
+  `CROSSOVER_TRUSTED_PROXY_COUNT=1`, so only the right-most `X-Forwarded-For` address (added by
+  Render's proxy) is trusted and visitors can't fake theirs. Render doesn't document how many
+  proxies add addresses, so **check it once after the first deploy:**
+  1. In the API's Environment settings, set `CROSSOVER_LOG_FORWARDED_FOR=true` (Render restarts it).
+  2. Open the website, then look in the API's Logs for `Forwarded-for check: … -> visitor=…`.
+  3. If `visitor=` shows your own public IP, the setting is right. If it shows a Render or
+     Cloudflare address instead, tell me the logged chain and we'll adjust the count.
+  4. Set `CROSSOVER_LOG_FORWARDED_FOR` back to `false` (it logs IP addresses).
 
 **Free plan limits to know about** (Render docs, December 2026):
 - **The free Postgres expires 30 days after it's created.** You then have 14 days to upgrade;

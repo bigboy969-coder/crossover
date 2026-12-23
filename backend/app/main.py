@@ -155,8 +155,13 @@ def require_supported_pair(source: Company, target: Company) -> None:
 
 
 @app.get("/api/converters", response_model=ConvertersResponse)
-def converters():
+def converters(request: Request):
     """Which companies ManageBetCodes can convert from / to, for CROSSOVER_CONVERSION_COUNTRY."""
+    if settings.log_forwarded_for:
+        lines = request.headers.getlist("x-forwarded-for")
+        log.info("Forwarded-for check: peer=%s x-forwarded-for=%s -> visitor=%s (trusted proxies: %d)",
+                 request.client.host if request.client else "?", lines or "(none)",
+                 client_ip(request, settings.trusted_proxy_count), settings.trusted_proxy_count)
     try:
         result = get_catalog().get()
     except CatalogUnavailable as e:

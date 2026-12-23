@@ -20,6 +20,8 @@ from typing import Callable
 
 from fastapi import Request
 from sqlalchemy import delete
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from .adapters.code_converters import RealConversion, RealSelection
 
@@ -115,8 +117,8 @@ class ConversionCache:
                 if row is None or self._clock() >= row.expires_at:
                     return None
                 return _from_json(row.result)
-        except Exception:  # noqa: BLE001
-            log.exception("Conversion cache read failed")
+        except Exception as e:  # noqa: BLE001
+            log.warning("Conversion cache read failed (%s)", type(e).__name__)  # no details: may hold codes
             return None
 
     def put(self, source: str, target: str, code: str, result: RealConversion) -> None:
@@ -124,14 +126,20 @@ class ConversionCache:
             return
         from .db import ConversionCacheRow
         now = self._clock()
+        values = dict(source=source, target=target, code=code, result=_to_json(result),
+                      expires_at=now + self.ttl)
         try:
             with self._session() as db:
                 db.execute(delete(ConversionCacheRow).where(ConversionCacheRow.expires_at <= now))
-                db.merge(ConversionCacheRow(source=source, target=target, code=code,
-                                            result=_to_json(result), expires_at=now + self.ttl))
+                # Insert or update in one statement, so two identical requests at once don't clash.
+                insert = pg_insert if db.get_bind().dialect.name == "postgresql" else sqlite_insert
+                stmt = insert(ConversionCacheRow).values(**values)
+                db.execute(stmt.on_conflict_do_update(
+                    index_elements=["source", "target", "code"],
+                    set_={"result": stmt.excluded.result, "expires_at": stmt.excluded.expires_at}))
                 db.commit()
-        except Exception:  # noqa: BLE001 - e.g. two identical requests at once: fine to skip
-            log.warning("Conversion cache write skipped", exc_info=True)
+        except Exception as e:  # noqa: BLE001 - the cache is optional: never block a conversion
+            log.warning("Conversion cache write skipped (%s)", type(e).__name__)  # no details: may hold codes
 
 
 def _to_json(r: RealConversion) -> str:

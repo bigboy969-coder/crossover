@@ -82,6 +82,9 @@ class Settings(BaseSettings):
     # How many proxies sit in front of the app (0 = none: use the connection's address).
     # Behind one proxy/load balancer (most hosts) set 1, so X-Forwarded-For is used safely.
     trusted_proxy_count: int = 0
+    # Temporary check after deploying: log the X-Forwarded-For chain and the visitor address
+    # chosen, once per page load (GET /api/converters). Turn off again afterwards: it logs IPs.
+    log_forwarded_for: bool = False
     # Daily / monthly caps on SUCCESSFUL conversions per service, stored in the database
     # (UTC days and months). 0 = never call that service. Defaults match the free plans.
     betrelay_daily_cap: int = 5

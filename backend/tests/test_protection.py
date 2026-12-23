@@ -463,3 +463,55 @@ def test_empty_database_url_falls_back_to_the_default(monkeypatch):
     monkeypatch.delenv("CROSSOVER_DATABASE_URL", raising=False)
     monkeypatch.setenv("DATABASE_URL", "")
     assert Settings(_env_file=None).database_url == "sqlite:///./crossover.db"
+
+
+def test_control_characters_in_codes_are_rejected(client):
+    for bad in ("AB\x00CD", "AB\nCD", "AB\x7fCD"):
+        r = client.post("/api/convert", json={"code": bad, "source": "sportybet", "target": "1xbet"})
+        assert r.status_code == 422 and "aren’t allowed" in r.json()["detail"]
+
+
+def test_cache_write_twice_is_an_update_not_an_error(tmp_path, caplog):
+    cache, _ = db_cache(tmp_path)
+    cache.put("a", "b", "C1", RealConversion("p", "P", "X"))
+    with caplog.at_level("WARNING", logger="crossover.protection"):
+        cache.put("a", "b", "C1", RealConversion("p", "P", "Y"))
+    assert "skipped" not in caplog.text
+    assert cache.get("a", "b", "C1").new_code == "Y"
+
+
+def test_cache_errors_never_log_codes(caplog):
+    class Boom:
+        def __enter__(self):
+            raise RuntimeError("SELECT ... WHERE code = 'SECRETCODE1'")
+
+        def __exit__(self, *a):
+            return False
+    cache = ConversionCache(600, lambda: Boom())
+    with caplog.at_level("WARNING", logger="crossover.protection"):
+        cache.get("a", "b", "SECRETCODE1")
+        cache.put("a", "b", "SECRETCODE1", RealConversion("p", "P", "X"))
+    assert "RuntimeError" in caplog.text and "SECRETCODE1" not in caplog.text
+
+
+def test_database_errors_hide_query_values(tmp_path):
+    from sqlalchemy import text
+    from sqlalchemy.exc import DBAPIError
+    engine = make_engine(f"sqlite:///{tmp_path}/h.db")
+    with pytest.raises(DBAPIError) as err:
+        with engine.connect() as conn:
+            conn.execute(text("SELECT * FROM missing_table WHERE code = :c"), {"c": "SECRETCODE1"})
+    assert "SECRETCODE1" not in str(err.value)
+
+
+def test_forwarded_for_check_logs_only_when_enabled(client, monkeypatch, caplog):
+    cat = catalog(FakeMbc())
+    monkeypatch.setattr(main, "get_catalog", lambda: cat)
+    with caplog.at_level("INFO", logger="crossover"):
+        client.get("/api/converters", headers={"X-Forwarded-For": "6.6.6.6, 1.2.3.4"})
+    assert "Forwarded-for check" not in caplog.text
+    monkeypatch.setattr(settings, "log_forwarded_for", True)
+    monkeypatch.setattr(settings, "trusted_proxy_count", 1)
+    with caplog.at_level("INFO", logger="crossover"):
+        client.get("/api/converters", headers={"X-Forwarded-For": "6.6.6.6, 1.2.3.4"})
+    assert "visitor=1.2.3.4" in caplog.text

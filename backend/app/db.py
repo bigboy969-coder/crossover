@@ -99,9 +99,10 @@ def make_engine(url: str):
     if url in ("sqlite://", "sqlite:///:memory:"):
         # In-memory DB (tests): share one connection so every session sees the same data.
         return create_engine(url, connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    # hide_parameters: database errors never include the values (e.g. booking codes) in logs.
     if url.startswith("sqlite"):
-        return create_engine(url, connect_args={"check_same_thread": False})
-    return create_engine(url, pool_pre_ping=True)
+        return create_engine(url, connect_args={"check_same_thread": False}, hide_parameters=True)
+    return create_engine(url, pool_pre_ping=True, hide_parameters=True)
 
 
 engine = make_engine(settings.database_url)

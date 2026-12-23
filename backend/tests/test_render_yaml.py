@@ -16,7 +16,8 @@ def env(service):
 
 def test_free_postgres_feeds_database_url():
     db = RENDER["databases"][0]
-    assert db["plan"] == "free" and db["region"] == API["region"]
+    assert db["plan"] == "free" and db["region"] == API["region"]   # same region: internal URL works
+    assert db["ipAllowList"] == []                                    # no connections from the internet
     assert env(API)["DATABASE_URL"]["fromDatabase"] == {"name": db["name"], "property": "connectionString"}
     assert env(API)["CROSSOVER_REQUIRE_PERSISTENT_DATABASE"]["value"] == "true"
 

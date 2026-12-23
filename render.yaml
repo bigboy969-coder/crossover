@@ -14,6 +14,9 @@ databases:
     region: frankfurt          # closest Render region to Tanzania; must match the API's region
     databaseName: crossover
     user: crossover
+    # Block ALL connections from the internet. The API still connects over Render's private
+    # network (DATABASE_URL below is the internal URL; same region required).
+    ipAllowList: []
 
 services:
   # ---- API (FastAPI) ----------------------------------------------------------------------
@@ -25,8 +28,11 @@ services:
     rootDir: backend
     buildCommand: pip install -r requirements.txt
     # --no-proxy-headers: don't let uvicorn trust X-Forwarded-For from anyone (Render sets
-    # FORWARDED_ALLOW_IPS=*). Crossover reads only the address added by Render's proxy itself
-    # (CROSSOVER_TRUSTED_PROXY_COUNT=1), so visitors can't fake their address.
+    # FORWARDED_ALLOW_IPS=*). Crossover reads only the right-most address, the one added by
+    # Render's own proxy (CROSSOVER_TRUSTED_PROXY_COUNT=1). Render doesn't document how many
+    # proxies append to X-Forwarded-For: 1 is the safe choice (if there are more, visitors
+    # behind the same edge share a limit; they can never fake one). Verify after the first
+    # deploy with CROSSOVER_LOG_FORWARDED_FOR (see README > Deploying to Render).
     startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT --no-proxy-headers
     healthCheckPath: /api/health
     envVars:

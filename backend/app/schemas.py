@@ -55,6 +55,8 @@ class ConvertRequest(BaseModel):
         v = v.strip()
         if not v:
             raise ValueError("Paste a booking code first.")
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in v):  # control characters, incl. NUL
+            raise ValueError("That booking code contains characters that aren’t allowed.")
         return v
 
 
